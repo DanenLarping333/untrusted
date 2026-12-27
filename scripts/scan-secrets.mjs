@@ -186,7 +186,11 @@ export function scanText(text, displayPath = "<memory>") {
 
 function toDisplayPath(filePath, baseDir) {
   const relPath = path.relative(baseDir, filePath);
-  return (relPath && !relPath.startsWith("..") ? relPath : filePath)
+  const isWithinBase =
+    relPath !== ".." &&
+    !relPath.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relPath);
+  return (relPath && isWithinBase ? relPath : filePath)
     .split(path.sep)
     .join("/");
 }

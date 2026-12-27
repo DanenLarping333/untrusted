@@ -515,3 +515,27 @@ test("CLI drains a large JSON report through a delayed stdout pipe before exitin
     assert.deepEqual(result.warnings, []);
   });
 });
+
+test("displays double-dot-prefixed files inside the base directory as relative paths", () => {
+  withTempDir((dir) => {
+    const baseDir = path.join(dir, "repo");
+    fs.mkdirSync(path.join(baseDir, "..docs"), { recursive: true });
+    for (const name of ["..notes.md", path.join("..docs", "guide.md"), "notes.md"]) {
+      fs.writeFileSync(path.join(baseDir, name), `${fakeAwsKey()}\n`);
+    }
+    const expected = ["..docs/guide.md", "..notes.md", "notes.md"];
+    const findings = scanPaths(["."], baseDir);
+    assert.deepEqual(findings.map((f) => f.path).sort(), expected);
+
+    const result = runScannerCli(["--json", "."], baseDir);
+    assert.equal(result.status, 1);
+    assert.deepEqual(JSON.parse(result.stdout).findings.map((f) => f.path).sort(), expected);
+
+    // Genuine parent traversal must still display the absolute outside path.
+    const outsideFile = path.join(dir, "outside.md");
+    fs.writeFileSync(outsideFile, `${fakeAwsKey()}\n`);
+    const outside = scanPaths([path.join("..", "outside.md")], baseDir);
+    assert.equal(outside.length, 1);
+    assert.equal(outside[0].path, outsideFile.split(path.sep).join("/"));
+  });
+});
