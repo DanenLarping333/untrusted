@@ -7,7 +7,7 @@
 | User's active daily repository | Trusted | Normal read, edit, install, build, and test | Standard [secret-hygiene](../../secret-hygiene/SKILL.md) | Unexpected new scripts, unfamiliar dependencies, or external PR changes |
 | Newly cloned repo, fork PR, or coding test; task is review or Q&A | Untrusted | Read-only static inspection only | Do not run package managers, tests, hooks, or MCP servers | User asks to execute code or run tests |
 | Unfamiliar repo or package; task requires install, build, or test | Untrusted | Inspect entry points first, then run isolated | Disposable container/VM, no host secrets, no home mount, script-disabled install first | No sandbox is available, or scripts contain red flags |
-| Any repo asking for cloud keys, browser cookies, host files, or an unfamiliar MCP server | High risk | Stop before executing | Do not grant credentials or start the MCP server | Always: explain what was requested and ask explicitly |
+| Any repo asking for cloud keys, browser cookies, host files, or an unfamiliar MCP server | High risk | Stop before executing | Do not grant credentials or start the MCP server | Explain the specific access and destination; ask if not already authorized |
 
 ## Isolation checklist before running untrusted code
 
@@ -16,7 +16,7 @@ When executing code from an unfamiliar repository is necessary:
 2. Start with a clean environment: do not forward host API keys, cloud credentials, SSH agents, or `~/.aws`, `~/.ssh`, `~/.npmrc`, `~/.netrc`, or Docker sockets.
 3. Do not mount the host home directory; mount only the repository copy needed for the task.
 4. Restrict outbound network access to what the build strictly requires (or disable network completely after offline inspection).
-5. Use script-disabled install flags first (`--ignore-scripts`, `--only-binary=:all:`, `--no-build`) and inspect before running project scripts or tests.
+5. Use the relevant install restrictions first (`--ignore-scripts`, `--only-binary=:all:`, `--no-build`). Inspect package-manager plugins and workspace hooks too; these flags do not suppress every execution path. Review before running project scripts or tests.
 
 If no isolation is available on the machine, do not silently run untrusted code on the host. Tell the user what is missing and offer either read-only review or wait for explicit user confirmation.
 

@@ -9,7 +9,7 @@ Surfaces:
 - Shell configs (`~/.bashrc`, `~/.zshrc`, `~/.profile`, PowerShell `$PROFILE`)
 
 Safe checks:
-- Print variable names only: `env | cut -d= -f1 | sort`
+- Print names through a trusted runtime API, not line-based filtering: `node -e 'console.log(JSON.stringify(Object.keys(process.env).sort()))'`. Multiline values can escape `env | cut` pipelines.
 - Check one variable's presence: `test -n "${GITHUB_TOKEN:-}" && echo set || echo unset`
 - PowerShell presence check: `if ($env:GITHUB_TOKEN) { "set" } else { "unset" }`
 
@@ -20,9 +20,9 @@ Surfaces:
 - Local certificate or key files: `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `service-account*.json`
 
 Safe checks:
-- List defined keys only: `grep -E '^[A-Za-z_][A-Za-z0-9_]*=' .env | cut -d= -f1`
+- Use a trusted parser for the actual `.env` format. Report only expected key names and set/unset status; do not source the file or print multiline values.
 - Compare keys against `.env.example` without printing values.
-- Verify `.env` is listed in `.gitignore` using `git check-ignore -v .env`.
+- Check ignore rules with `git check-ignore -v .env` and tracked state with `git ls-files -- .env`. Ignore rules do not protect already tracked files.
 
 ## 3. SSH and GPG keys
 

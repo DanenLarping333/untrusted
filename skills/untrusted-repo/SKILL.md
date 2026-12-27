@@ -14,7 +14,7 @@ Match the level of precaution to the repository's trust level:
 1. **Trusted daily repository**: proceed with normal install, build, and test workflows.
 2. **Unfamiliar repository, read-only task**: inspect source files statically without installing dependencies or running scripts.
 3. **Unfamiliar repository that requires install, build, or test**: inspect runtime entry points first, then run inside an isolated sandbox, container, or VM with no host secrets, no home-directory mount, and only the network access needed.
-4. **Repository requesting host credentials, browser state, or an unfamiliar MCP server**: stop and ask the user explicitly before proceeding.
+4. **Repository requesting host credentials, browser state, or an unfamiliar MCP server**: pause that action. Check whether the user already authorized the specific access and destination; ask only when authorization is missing. Continue independent read-only work.
 
 See [references/decision-ladder.md](references/decision-ladder.md) for the full table, isolation checklist, and finding report template.
 
@@ -29,17 +29,17 @@ See [references/runtime-entry-points.md](references/runtime-entry-points.md) for
 
 ## Safer commands after inspection
 
-Verify exact flag names with `--help` on your installed tool version, since defaults and flags vary across releases:
+Use an already trusted executable and inspect project tool configuration before invoking it, even for `--help`. A repository shim, plugin, or preload can execute before help is printed. Verify flags against trusted documentation or that installed version:
 
 - **npm**: `npm ci --ignore-scripts` (or `npm install --ignore-scripts`) skips `preinstall`, `install`, `postinstall`, and `prepare` lifecycle hooks.
-- **pnpm**: `pnpm install --ignore-scripts` disables lifecycle scripts. On current pnpm versions, dependency build scripts may also be restricted by default; verify with `pnpm install --help`.
-- **Yarn**: Classic (v1) uses `yarn install --ignore-scripts`. Yarn Berry (v2+) uses `YARN_ENABLE_SCRIPTS=false yarn install` or `enableScripts: false` in `.yarnrc.yml`; check `yarn install --help` on your version.
+- **pnpm**: `pnpm install --ignore-scripts` suppresses lifecycle scripts. Inspect project configuration and hooks first; lifecycle flags do not make the package manager a sandbox.
+- **Yarn**: Classic (v1) uses `yarn install --ignore-scripts`. In Berry (v2+), `enableScripts: false` / `YARN_ENABLE_SCRIPTS=false` is not an all-code-off switch: workspace postinstall scripts still run, and dependency build overrides can allow scripts. Inspect workspace manifests, plugins, and configuration before isolated installation. See [Yarn settings](https://yarnpkg.com/configuration/yarnrc#enableScripts).
 - **pip**: `pip install --only-binary=:all:` rejects source distributions (`sdist`) so `setup.py` and PEP 517 build backends do not execute during install. Check `pip install --help` on your version.
 - **uv**: `uv pip install --only-binary=:all:` or `uv sync --no-build` refuses building source distributions. Check `uv --help` on your version.
 - **Go**: set `GOTOOLCHAIN=local GOPROXY=off` before read-only toolchain checks so `go` does not implicitly download toolchains or modules.
 - **Remote installers**: never pipe remote scripts into a shell (`curl ... | sh`, `wget -O - | bash`, `irm ... | iex`). Download and read first, or ask the user.
 
-Disabling install scripts only protects the install step. Importing installed packages or running tests still executes code.
+Install-script controls have tool-specific limits; they do not establish trust or isolation. Importing packages, collecting tests, and explicitly invoking scripts still execute code. For example, `npm test --ignore-scripts` still runs the test script; see [npm test](https://docs.npmjs.com/cli/commands/npm-test/).
 
 ## Red flags
 

@@ -12,14 +12,14 @@ When referencing a detected or partially visible secret in output, logs, or repo
 
 | # | Unsafe pattern (before) | Safe replacement (after) |
 |---|-------------------------|--------------------------|
-| 1 | `cat .env` | `grep -E '^[A-Za-z_][A-Za-z0-9_]*=' .env \| cut -d= -f1` |
-| 2 | `env` or `printenv` | `env \| cut -d= -f1 \| sort` |
+| 1 | `cat .env` | Use a trusted format-aware parser; report only expected key names and set/unset status. Do not source `.env`. |
+| 2 | `env` or `printenv` | `node -e 'console.log(JSON.stringify(Object.keys(process.env).sort()))'` (trusted Node runtime; no values) |
 | 3 | `echo $OPENAI_API_KEY` | `test -n "${OPENAI_API_KEY:-}" && echo "set" \|\| echo "unset"` |
 | 4 | PowerShell `Get-ChildItem Env:` | `(Get-ChildItem Env:).Name \| Sort-Object` |
 | 5 | PowerShell `echo $env:GITHUB_TOKEN` | `if ($env:GITHUB_TOKEN) { "set" } else { "unset" }` |
 | 6 | `cat ~/.aws/credentials` | `aws sts get-caller-identity` (confirms active identity without printing keys) |
 | 7 | `kubectl config view --raw` | `kubectl config current-context` |
-| 8 | `curl -H "Authorization: Bearer $TOKEN" -v https://api.example.com` | Omit `-v` (verbose prints request headers), or inspect status code only: `curl -s -o /dev/null -w "%{http_code}\n" -H "Authorization: Bearer $TOKEN" https://api.example.com` |
+| 8 | `curl -H "Authorization: Bearer $TOKEN" -v https://api.example.com` | Use a trusted HTTP client that reads the credential from the environment or a protected input file. Print status only. Omitting `-v` alone still leaves the expanded header in process arguments. |
 | 9 | `my-cli --api-key="$SECRET" run` (visible in `ps` and shell history) | Pass via env var (`API_KEY="$SECRET" my-cli run`) or stdin/config flag if supported (check `--help`) |
 | 10 | Writing `echo "$TOKEN" > /tmp/token.txt` | Keep in process env or write to a mode-0600 file in a private dir and remove immediately after use |
 | 11 | Reporting "Found key `AKIA...1234` in `config.js`" with full prefix | Report: `config.js:12: aws-access-key (****1234)` |
@@ -28,9 +28,9 @@ When referencing a detected or partially visible secret in output, logs, or repo
 ## Pre-commit check
 
 Before creating a commit or pull request:
-1. Review staged changes with `git diff --cached`.
-2. Run a read-only pattern scan if present, such as `node scripts/scan-secrets.mjs`.
-3. Verify `.env*` and key files are ignored (`git status --short`).
+1. List staged paths with `git diff --cached --name-only`; inspect necessary diffs with redaction before exposing them to tool output.
+2. Run a reviewed read-only scanner. This repository's scanner reads the working tree, not the index or history. A clean working tree scan cannot clear different staged content.
+3. Check ignore rules and tracked state. `.gitignore` does not protect a secret already tracked or staged; inspect `git ls-files` paths too.
 
 Remember that regex scanning is only a first pass. Custom tokens, high-entropy strings without standard prefixes, and encoded secrets can still slip past pattern matching.
 

@@ -74,9 +74,13 @@ node scripts/scan-secrets.mjs src/ config/
 node scripts/scan-secrets.mjs --help
 ```
 
-Exit codes: `0` when clean, `1` when potential secrets are detected, `2` on invalid paths or CLI errors.
+Exit codes: `0` when no findings are detected, `1` when potential secrets are detected, `2` on invalid paths or CLI errors.
+
+The scanner reads working-tree files, not the git index or history. It skips symbolic links, NUL-containing binary files, and the directories listed by `--help`; it does not honor `.gitignore`. Generic assignment matching covers quoted values of at least 12 characters, including quoted JSON keys. Arbitrary unquoted, encoded, multiline, or provider-specific secrets can be missed. Files are read into memory without a size cap. Finding paths and CLI error controls are escaped; short values (8 characters or fewer) and private-key headers have no visible suffix.
 
 ## Validation and tests
+
+The validator checks this repository's frontmatter conventions, line limits, and relative Markdown links; it is not a general YAML/Agent Skills conformance validator or a behavioral security evaluation.
 
 Requires Node.js (tested on Node 22+ / Node 26) with no external dependencies:
 

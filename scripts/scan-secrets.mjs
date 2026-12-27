@@ -51,13 +51,13 @@ export const RULES = [
   },
   {
     name: "generic-secret-assignment",
-    regex: /\b(?:password|secret|token|api[_-]?key)\s*[:=]\s*["']([^"']{12,})["']/gi,
+    regex: /\b(?:password|secret|token|api[_-]?key)["']?\s*[:=]\s*["']([^"'\r\n]{12,})["']/gi,
     valueGroup: 1,
   },
 ];
 
 export function redactSecret(value) {
-  if (!value || value.length <= 4) {
+  if (!value || value.length <= 8) {
     return "****";
   }
   return `****${value.slice(-4)}`;
@@ -97,7 +97,7 @@ export function scanText(text, displayPath = "<memory>") {
           path: displayPath,
           line: lineNumber,
           rule: rule.name,
-          redacted: redactSecret(rawValue),
+          redacted: rule.name === "private-key-block" ? "****" : redactSecret(rawValue),
         });
       }
     }
@@ -169,8 +169,15 @@ export function scanPaths(targetPaths, baseDir = process.cwd()) {
   return findings;
 }
 
+function escapeOutput(value) {
+  return String(value).replace(
+    /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/gu,
+    (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`
+  );
+}
+
 export function formatFinding(finding) {
-  return `${finding.path}:${finding.line}: ${finding.rule} (${finding.redacted})`;
+  return `${escapeOutput(finding.path)}:${finding.line}: ${finding.rule} (${escapeOutput(finding.redacted)})`;
 }
 
 function printHelp() {
@@ -199,7 +206,7 @@ export function main(argv = process.argv.slice(2)) {
 
   const unknownFlags = argv.filter((arg) => arg.startsWith("-"));
   if (unknownFlags.length > 0) {
-    console.error(`Unknown option: ${unknownFlags.join(", ")}`);
+    console.error(`Unknown option: ${escapeOutput(unknownFlags.join(", "))}`);
     console.error("Run with --help for usage.");
     return 2;
   }
@@ -211,7 +218,7 @@ export function main(argv = process.argv.slice(2)) {
     }
     return findings.length > 0 ? 1 : 0;
   } catch (err) {
-    console.error(`Error: ${err.message}`);
+    console.error(`Error: ${escapeOutput(err.message)}`);
     return 2;
   }
 }

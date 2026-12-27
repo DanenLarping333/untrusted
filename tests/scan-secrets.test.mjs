@@ -172,3 +172,41 @@ test("CLI supports --help and exits 0", () => {
   });
   assert.match(stdout, /Usage: node scripts\/scan-secrets\.mjs/);
 });
+
+
+test("redacts short values and private key headers without a suffix", () => {
+  for (const length of [5, 6, 7, 8]) {
+    assert.equal(redactSecret("s".repeat(length)), "****");
+  }
+  const finding = scanText(fakePrivateKeyHeader(), "key.pem")[0];
+  assert.equal(finding.redacted, "****");
+});
+
+test("detects quoted JSON secret assignments without leaking their values", () => {
+  const value = fakeGenericSecret();
+  for (const key of ["password", "secret", "token", "api_key", "api-key"]) {
+    const findings = scanText(JSON.stringify({ [key]: value }), "config.json");
+    assert.equal(findings.length, 1, key);
+    assert.equal(findings[0].rule, "generic-secret-assignment");
+    assert.ok(!formatFinding(findings[0]).includes(value));
+  }
+});
+
+test("escapes terminal controls in finding paths and CLI errors", () => {
+  const hostile = "bad\n\u001b[31m\u202etxt";
+  const finding = scanText(fakeAwsKey(), hostile)[0];
+  const output = formatFinding(finding);
+  assert.ok(!/[\r\n\u001b\u202e]/u.test(output));
+  assert.ok(output.includes("\\u001b"));
+  assert.ok(output.includes("\\u202e"));
+  try {
+    execFileSync(process.execPath, [SCANNER_PATH, "--" + hostile], {
+      encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+    });
+    assert.fail("expected CLI error");
+  } catch (err) {
+    assert.equal(err.status, 2);
+    assert.ok(!/[\u001b\u202e]/u.test(err.stderr));
+    assert.equal(err.stderr.trimEnd().split("\n").length, 2);
+  }
+});

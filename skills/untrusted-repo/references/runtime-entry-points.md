@@ -1,12 +1,15 @@
 # Runtime Entry Points by Ecosystem
 
-Files below can execute arbitrary code during installation, compilation, test discovery, container startup, or opening a repository in an editor or coding agent. Always verify exact tool flags and defaults with `--help` on your installed versions.
+Files below can execute arbitrary code during installation, compilation, test discovery, container startup, or opening a repository. Verify flags through trusted documentation or a trusted executable after inspecting project configuration. `--help` does not prevent startup hooks, plugins, or preloads.
 
 ## JavaScript and Node.js
 
-- `package.json` lifecycle scripts: `preinstall`, `install`, `postinstall`, `preprepare`, `prepare`, `postprepare`, `prepublish` run automatically during install unless disabled (`--ignore-scripts` in npm/pnpm/Yarn v1; `enableScripts: false` in Yarn v2+).
+- `package.json` lifecycle scripts: `preinstall`, `install`, `postinstall`, `preprepare`, `prepare`, `postprepare`, `prepublish` run automatically during install unless suppressed by the relevant lifecycle controls. npm/pnpm/Yarn v1 support `--ignore-scripts`; Yarn v2+ `enableScripts: false` still permits workspace postinstall scripts and can be overridden per dependency.
 - `binding.gyp`: triggers `node-gyp` native compilation via an implicit `install` script when `scripts.install` is omitted (also suppressed by `--ignore-scripts`).
-- `.npmrc` and `.yarnrc.yml`: can redirect package registries, load Yarn plugins (`plugins:` in `.yarnrc.yml`), or enable script execution. Inspect before running install.
+- `.npmrc` and `.yarnrc.yml`: can redirect package registries, load Yarn plugins (`plugins:` in `.yarnrc.yml`), select a repository-local Yarn executable (`yarnPath`), or enable script execution. Inspect before running install.
+
+- `.pnpmfile.cjs` / `.pnpmfile.mjs` (version-dependent) and workspace configuration: package-manager hooks may run independently of dependency lifecycle-script controls. See [pnpm install](https://pnpm.io/cli/install) for version-specific restrictions.
+- Environment preloads such as `NODE_OPTIONS`, and project-local executables on PATH, can run code before a command handles `--help`.
 
 ## Python
 

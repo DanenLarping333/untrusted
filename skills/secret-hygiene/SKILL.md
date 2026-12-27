@@ -16,7 +16,7 @@ Keep secret values out of chat output, terminal logs, diffs, commits, PRs, URLs,
 
 Treat these locations as secret-bearing by default:
 - environment variables and shell profiles
-- `.env`, `.env.*` (except template files like `.env.example` with placeholders)
+- `.env`, `.env.*`, including `.env.example` or other templates until their values are confirmed to be placeholders
 - `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config/gcloud`, `~/.azure`, `~/.kube/config`
 - `~/.netrc`, `~/.npmrc`, `~/.pypirc`, `~/.git-credentials`, `~/.docker/config.json`
 - browser cookies and profile stores
@@ -32,7 +32,7 @@ Never run commands that dump secret values to stdout:
 
 Instead:
 - Check existence without printing values: `test -n "${API_KEY:-}" && echo "set" || echo "unset"` (or in PowerShell: `[bool]$env:API_KEY`).
-- Inspect key names only: `cut -d= -f1 .env` (filtering comments) instead of reading the whole file.
+- For environment names, enumerate keys through a trusted runtime API, not `env | cut`; multiline values can leak through line-based filters. For `.env` files, use a trusted parser for the actual format and report only expected key names and set/unset status. Do not source the file.
 - Pass secrets via environment variables or stdin/files with restricted permissions, never as command-line arguments (CLI flags appear in process lists and shell history) and never in world-readable temp files.
 
 See [references/redaction.md](references/redaction.md) for concrete before/after command pairs.
@@ -52,7 +52,7 @@ If a tool or error unexpectedly prints a secret value, do not repeat it verbatim
 ## Code, commits, and accidental exposure
 
 - Never hardcode credentials, tokens, or private keys in source code, tests, or documentation. Use environment variables or clearly synthetic runtime-assembled fixtures in tests.
-- Before committing, review `git diff --cached` and run a first-pass scan such as `node scripts/scan-secrets.mjs` (when available in the workspace). Treat this scanner as a **read-only first pass, not proof that files are secret-free**.
+- Before committing, review staged changes without exposing secret-bearing lines to tool logs or chat. Check paths first (`git diff --cached --name-only`), then inspect only necessary content with redaction. Use a reviewed first-pass scanner when available. The working-tree scanner does not inspect the git index or history and is **not proof that files are secret-free**.
 - If a secret has already been printed to chat, written to a public log, or committed to git, state clearly which credential was exposed and recommend revoking and rotating it immediately. Rewriting git history alone does not invalidate an exposed secret.
 
 ## Related skills
