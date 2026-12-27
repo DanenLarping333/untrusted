@@ -7,9 +7,11 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import {
+  DEFAULT_MAX_FILE_BYTES,
   formatFinding,
   redactSecret,
   scanPaths,
+  scanStaged,
   scanText,
 } from "../scripts/scan-secrets.mjs";
 
@@ -33,6 +35,10 @@ function fakePrivateKeyHeader() {
   return ["-----", "BEGIN RSA ", "PRIVATE KEY", "-----"].join("");
 }
 
+function fakeEncryptedPrivateKeyHeader() {
+  return ["-----", "BEGIN ENCRYPTED ", "PRIVATE KEY", "-----"].join("");
+}
+
 function fakeSlackToken() {
   return ["xox", "b-", "1234567890", "-abcdefghij"].join("");
 }
@@ -49,6 +55,10 @@ function fakeGenericSecret() {
   return ["my_", "synthetic_", "value_", "9988"].join("");
 }
 
+function fakeDbPassword() {
+  return ["prod_", "dbPass", "Word_", "7741"].join("");
+}
+
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "untrusted-scan-test-"));
   try {
@@ -58,16 +68,49 @@ function withTempDir(fn) {
   }
 }
 
+function runScannerCli(args, cwd = REPO_ROOT) {
+  try {
+    const stdout = execFileSync(process.execPath, [SCANNER_PATH, ...args], {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return { status: 0, stdout, stderr: "" };
+  } catch (err) {
+    return {
+      status: err.status,
+      stdout: err.stdout || "",
+      stderr: err.stderr || "",
+    };
+  }
+}
+
+function initTempGitRepo(dir) {
+  const git = (args) =>
+    execFileSync("git", args, {
+      cwd: dir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  git(["init", "-q"]);
+  git(["config", "user.name", "Test User"]);
+  git(["config", "user.email", "test@example.invalid"]);
+  return git;
+}
+
 test("detects all major secret pattern families", () => {
   const sample = [
     `aws = "${fakeAwsKey()}"`,
     `gh = "${fakeGithubClassic()}"`,
     `pat = "${fakeGithubPat()}"`,
     fakePrivateKeyHeader(),
+    fakeEncryptedPrivateKeyHeader(),
     `slack = "${fakeSlackToken()}"`,
     `google = "${fakeGoogleKey()}"`,
     `ai = "${fakeAiSkToken()}"`,
+    ['dsn = "postgres', "://admin:", fakeDbPassword(), '@db.internal/app"'].join(""),
     ["api_", 'key = "', fakeGenericSecret(), '"'].join(""),
+    ["export DB_PASS", "WORD=", fakeDbPassword(), " # prod"].join(""),
   ].join("\n");
 
   const findings = scanText(sample, "sample.txt");
@@ -80,7 +123,35 @@ test("detects all major secret pattern families", () => {
   assert.ok(rules.has("slack-token"), "expected slack-token");
   assert.ok(rules.has("google-api-key"), "expected google-api-key");
   assert.ok(rules.has("ai-provider-sk-token"), "expected ai-provider-sk-token");
+  assert.ok(rules.has("url-credentials"), "expected url-credentials");
   assert.ok(rules.has("generic-secret-assignment"), "expected generic-secret-assignment");
+  assert.ok(rules.has("env-secret-assignment"), "expected env-secret-assignment");
+
+  const encryptedFinding = findings.find(
+    (f) => f.rule === "private-key-block" && f.line === 5
+  );
+  assert.equal(encryptedFinding?.redacted, "****");
+});
+
+test("filters obvious placeholders and avoids duplicate generic findings on specific tokens", () => {
+  const aws = fakeAwsKey();
+  const sample = [
+    `AWS_ACCESS_KEY=${aws}`,
+    "API_KEY=your_api_key_here",
+    "DB_PASSWORD=${DB_PASSWORD}",
+    "AUTH_TOKEN=CHANGEME_123456",
+    "SECRET=placeholder_secret_value",
+    "TOKEN=xxxxxxxxxxxx",
+    "API_KEY=not a single token value",
+    'password = "example_password_value"',
+    "url = https://user:<password>@example.com/v1",
+    "url2 = https://user:example_pass@example.com/v1",
+  ].join("\n");
+
+  const findings = scanText(sample, ".env.example");
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0].rule, "aws-access-key");
+  assert.equal(findings[0].line, 1);
 });
 
 test("produces zero findings on clean files and skips ignored directories and binaries", () => {
@@ -120,10 +191,9 @@ test("redaction never leaks full secret values and shows at most 4 trailing char
 test("CLI exits with code 0 on clean directory", () => {
   withTempDir((dir) => {
     fs.writeFileSync(path.join(dir, "notes.md"), "# Safe notes\nNo credentials here.\n");
-    const stdout = execFileSync(process.execPath, [SCANNER_PATH, dir], {
-      encoding: "utf8",
-    });
-    assert.equal(stdout.trim(), "");
+    const res = runScannerCli([dir]);
+    assert.equal(res.status, 0);
+    assert.equal(res.stdout.trim(), "");
   });
 });
 
@@ -133,46 +203,161 @@ test("CLI exits with code 1 when a secret is found and prints redacted finding",
     const targetFile = path.join(dir, "leak.env");
     fs.writeFileSync(targetFile, `AWS_ACCESS_KEY_ID=${aws}\n`);
 
-    let exitCode = 0;
-    let stdout = "";
-    try {
-      execFileSync(process.execPath, [SCANNER_PATH, dir], { encoding: "utf8" });
-    } catch (err) {
-      exitCode = err.status;
-      stdout = err.stdout;
-    }
-
-    assert.equal(exitCode, 1);
-    assert.match(stdout, /leak\.env:1: aws-access-key \(\*\*\*\*MPLE\)/);
-    assert.ok(!stdout.includes(aws), "CLI output must never contain raw secret");
+    const res = runScannerCli([dir]);
+    assert.equal(res.status, 1);
+    assert.match(res.stdout, /leak\.env:1: aws-access-key \(\*\*\*\*MPLE\)/);
+    assert.ok(!res.stdout.includes(aws), "CLI output must never contain raw secret");
   });
 });
 
-test("CLI rejects missing path with non-zero exit and clear message", () => {
+test("CLI rejects missing path with exit 2 and clear message", () => {
   const missing = path.join(os.tmpdir(), `does-not-exist-${Date.now()}`);
-  let exitCode = 0;
-  let stderr = "";
-  try {
-    execFileSync(process.execPath, [SCANNER_PATH, missing], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-  } catch (err) {
-    exitCode = err.status;
-    stderr = err.stderr;
-  }
-
-  assert.notEqual(exitCode, 0);
-  assert.match(stderr, /Path not found/i);
+  const res = runScannerCli([missing]);
+  assert.equal(res.status, 2);
+  assert.match(res.stderr, /Path not found/i);
 });
 
 test("CLI supports --help and exits 0", () => {
-  const stdout = execFileSync(process.execPath, [SCANNER_PATH, "--help"], {
-    encoding: "utf8",
-  });
-  assert.match(stdout, /Usage: node scripts\/scan-secrets\.mjs/);
+  const res = runScannerCli(["--help"]);
+  assert.equal(res.status, 0);
+  assert.match(res.stdout, /Usage: node scripts\/scan-secrets\.mjs/);
+  assert.match(res.stdout, /--staged/);
+  assert.match(res.stdout, /--json/);
 });
 
+test("CLI supports --json output for clean, finding, and error cases", () => {
+  withTempDir((dir) => {
+    fs.writeFileSync(path.join(dir, "ok.txt"), "clean text\n");
+    const cleanRes = runScannerCli(["--json", dir]);
+    assert.equal(cleanRes.status, 0);
+    const cleanJson = JSON.parse(cleanRes.stdout);
+    assert.equal(cleanJson.mode, "paths");
+    assert.equal(cleanJson.exitCode, 0);
+    assert.deepEqual(cleanJson.findings, []);
+    assert.deepEqual(cleanJson.warnings, []);
+    assert.equal(cleanJson.error, null);
+
+    const secret = fakeDbPassword();
+    fs.writeFileSync(path.join(dir, ".env"), `DB_PASSWORD=${secret}\n`);
+    const leakRes = runScannerCli(["--json", dir]);
+    assert.equal(leakRes.status, 1);
+    assert.ok(!leakRes.stdout.includes(secret), "JSON output must never leak raw secret");
+    const leakJson = JSON.parse(leakRes.stdout);
+    assert.equal(leakJson.exitCode, 1);
+    assert.equal(leakJson.findings.length, 1);
+    assert.equal(leakJson.findings[0].rule, "env-secret-assignment");
+    assert.equal(leakJson.findings[0].redacted, "****7741");
+
+    const errRes = runScannerCli(["--json", "--bogus-flag"]);
+    assert.equal(errRes.status, 2);
+    const errJson = JSON.parse(errRes.stdout);
+    assert.equal(errJson.exitCode, 2);
+    assert.match(errJson.error, /Unknown option/);
+  });
+});
+
+test("CLI supports -- separator for paths starting with hyphen", () => {
+  withTempDir((dir) => {
+    const dashFile = "-leading.env";
+    fs.writeFileSync(path.join(dir, dashFile), `AWS_KEY=${fakeAwsKey()}\n`);
+    const res = runScannerCli(["--", dashFile], dir);
+    assert.equal(res.status, 1);
+    assert.match(res.stdout, /-leading\.env:1: aws-access-key \(\*\*\*\*MPLE\)/);
+  });
+});
+
+test("enforces file size cap with warning and exit code 2 when no findings occur", () => {
+  withTempDir((dir) => {
+    const bigPath = path.join(dir, "huge.log");
+    fs.writeFileSync(bigPath, "a".repeat(256));
+
+    const warnings = [];
+    const findings = scanPaths([dir], dir, { maxFileBytes: 64, warnings });
+    assert.equal(findings.length, 0);
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0].code, "file-too-large");
+    assert.equal(warnings[0].path, "huge.log");
+
+    // Verify CLI exits 2 on a file exceeding the default cap.
+    fs.writeFileSync(bigPath, Buffer.alloc(DEFAULT_MAX_FILE_BYTES + 16, 0x61));
+    const cliRes = runScannerCli([dir]);
+    assert.equal(cliRes.status, 2);
+    assert.match(cliRes.stderr, /file-too-large/);
+
+    // When a real finding also exists, findings take precedence (exit 1) while warning stays visible.
+    fs.writeFileSync(path.join(dir, "leak.txt"), `key="${fakeAwsKey()}"\n`);
+    const mixedRes = runScannerCli([dir]);
+    assert.equal(mixedRes.status, 1);
+    assert.match(mixedRes.stdout, /aws-access-key/);
+    assert.match(mixedRes.stderr, /file-too-large/);
+  });
+});
+
+test("scans git staged index accurately with --staged", () => {
+  withTempDir((dir) => {
+    const git = initTempGitRepo(dir);
+    const aws = fakeAwsKey();
+
+    // Unborn repo (no commits yet): --staged must still catch staged secrets.
+    fs.writeFileSync(path.join(dir, "initial.env"), `AWS_KEY=${aws}\n`);
+    git(["add", "initial.env"]);
+    const unbornHit = runScannerCli(["--staged", "--json"], dir);
+    assert.equal(unbornHit.status, 1);
+    assert.equal(JSON.parse(unbornHit.stdout).findings[0].path, "initial.env");
+    git(["reset", "-q", "initial.env"]);
+    fs.unlinkSync(path.join(dir, "initial.env"));
+
+    // Clean initial commit.
+    fs.writeFileSync(path.join(dir, "app.txt"), "hello\n");
+    git(["add", "app.txt"]);
+    git(["commit", "-q", "-m", "init"]);
+
+    // Unstaged secret in working tree must NOT be reported by --staged.
+    fs.writeFileSync(path.join(dir, "unstaged.env"), `KEY=${aws}\n`);
+    const cleanStaged = runScannerCli(["--staged", "--json"], dir);
+    assert.equal(cleanStaged.status, 0);
+    assert.equal(JSON.parse(cleanStaged.stdout).findings.length, 0);
+
+    // Stage a secret, then overwrite working tree with clean text: --staged must still catch it.
+    fs.writeFileSync(path.join(dir, "app.txt"), `TOKEN=${aws}\n`);
+    git(["add", "app.txt"]);
+    fs.writeFileSync(path.join(dir, "app.txt"), "clean working tree\n");
+
+    const stagedHit = runScannerCli(["--staged", "--json"], dir);
+    assert.equal(stagedHit.status, 1);
+    const parsed = JSON.parse(stagedHit.stdout);
+    assert.equal(parsed.mode, "staged");
+    assert.equal(parsed.findings.length, 1);
+    assert.equal(parsed.findings[0].path, "app.txt");
+    assert.equal(parsed.findings[0].rule, "aws-access-key");
+    assert.ok(!stagedHit.stdout.includes(aws));
+
+    // Staged binary blob is skipped; oversized staged blob records warning via API cap.
+    const bin = Buffer.from([0x00, 0x01, ...Buffer.from(aws)]);
+    fs.writeFileSync(path.join(dir, "blob.bin"), bin);
+    fs.writeFileSync(path.join(dir, "app.txt"), "a".repeat(200));
+    git(["add", "blob.bin", "app.txt"]);
+
+    const capped = scanStaged(dir, { maxFileBytes: 64 });
+    assert.equal(capped.findings.length, 0);
+    assert.equal(capped.warnings.length, 1);
+    assert.equal(capped.warnings[0].code, "file-too-large");
+    assert.equal(capped.warnings[0].path, "app.txt");
+
+    // Combining --staged with positional paths is rejected with exit 2.
+    const combo = runScannerCli(["--staged", "app.txt"], dir);
+    assert.equal(combo.status, 2);
+    assert.match(combo.stderr, /Cannot combine --staged/);
+  });
+});
+
+test("--staged fails with exit 2 outside a git repository", () => {
+  withTempDir((dir) => {
+    const res = runScannerCli(["--staged"], dir);
+    assert.equal(res.status, 2);
+    assert.match(res.stderr, /git rev-parse failed/i);
+  });
+});
 
 test("redacts short values and private key headers without a suffix", () => {
   for (const length of [5, 6, 7, 8]) {
@@ -192,6 +377,65 @@ test("detects quoted JSON secret assignments without leaking their values", () =
   }
 });
 
+test("detects prefixed secret identifiers, handles CR line endings, and rejects URL query false positives", () => {
+  const val = fakeGenericSecret();
+  const sample = [
+    ["const client_", 'secret = "', val, '"'].join(""),
+    ["const db_", 'password = "', val, '"'].join(""),
+    ["const access_", 'token = "', val, '"'].join(""),
+    ["const jwt", 'Secret = "', val, '"'].join(""),
+    JSON.stringify({ db_password: val }),
+    "const bad = 'https://example.com:8080?email=alice@example.com';",
+    "const frag = 'https://example.com:8080#alice@example.com';",
+    `const mismatch = "token = 'not_closed_double_quote_1234"`,
+  ].join("\r");
+
+  const findings = scanText(sample, "app.js");
+  assert.equal(findings.length, 5);
+  assert.deepEqual(
+    findings.map((f) => f.line),
+    [1, 2, 3, 4, 5]
+  );
+  assert.ok(findings.every((f) => f.rule === "generic-secret-assignment"));
+});
+
+test("enforces directory depth limit without crashing and validates maxFileBytes", () => {
+  withTempDir((dir) => {
+    const deep = path.join(dir, "a", "b", "c", "d");
+    fs.mkdirSync(deep, { recursive: true });
+    fs.writeFileSync(path.join(deep, "note.txt"), "ok\n");
+
+    const warnings = [];
+    const findings = scanPaths([dir], dir, { maxDirDepth: 2, warnings });
+    assert.equal(findings.length, 0);
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0].code, "max-depth");
+
+    assert.throws(() => scanPaths([dir], dir, { maxFileBytes: 0 }), RangeError);
+    assert.throws(() => scanPaths([dir], dir, { maxFileBytes: -5 }), RangeError);
+  });
+});
+
+test("--staged disables repo core.fsmonitor hooks and rejects running inside .git", () => {
+  withTempDir((dir) => {
+    const git = initTempGitRepo(dir);
+    const marker = path.join(dir, "FSMONITOR_EXECUTED");
+    const hookCmd = `${process.execPath} -e "require('fs').writeFileSync(${JSON.stringify(marker)}, 'pwned')"`;
+    git(["config", "core.fsmonitor", hookCmd]);
+
+    fs.writeFileSync(path.join(dir, "safe.txt"), "hello\n");
+    git(["add", "safe.txt"]);
+
+    const res = runScannerCli(["--staged", "--json"], dir);
+    assert.equal(res.status, 0);
+    assert.equal(fs.existsSync(marker), false, "core.fsmonitor must never execute");
+
+    const insideGitDir = runScannerCli(["--staged"], path.join(dir, ".git"));
+    assert.equal(insideGitDir.status, 2);
+    assert.match(insideGitDir.stderr, /Not inside a git working tree/i);
+  });
+});
+
 test("escapes terminal controls in finding paths and CLI errors", () => {
   const hostile = "bad\n\u001b[31m\u202etxt";
   const finding = scanText(fakeAwsKey(), hostile)[0];
@@ -199,14 +443,75 @@ test("escapes terminal controls in finding paths and CLI errors", () => {
   assert.ok(!/[\r\n\u001b\u202e]/u.test(output));
   assert.ok(output.includes("\\u001b"));
   assert.ok(output.includes("\\u202e"));
-  try {
-    execFileSync(process.execPath, [SCANNER_PATH, "--" + hostile], {
-      encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
-    });
-    assert.fail("expected CLI error");
-  } catch (err) {
-    assert.equal(err.status, 2);
-    assert.ok(!/[\u001b\u202e]/u.test(err.stderr));
-    assert.equal(err.stderr.trimEnd().split("\n").length, 2);
-  }
+
+  const res = runScannerCli(["--" + hostile]);
+  assert.equal(res.status, 2);
+  assert.ok(!/[\u001b\u202e]/u.test(res.stderr));
+  assert.equal(res.stderr.trimEnd().split("\n").length, 2);
+});
+
+test("keeps literal dollar-prefixed passwords while filtering whole variable references", () => {
+  const literal = ["$", "R7mQ9vL2nX6p"].join("");
+  const samples = [
+    `DB_PASSWORD='${literal}'`,
+    `DB_PASSWORD=${literal}`,
+    `dsn = 'postgres://admin:${literal}@db.example.invalid/app'`,
+    'DB_PASSWORD=${DB_PASSWORD}',
+    'DB_PASSWORD=$DB_PASSWORD',
+    'DB_PASSWORD=${db_password}',
+  ];
+  const findings = scanText(samples.join("\n"), ".env");
+  assert.deepEqual(findings.map((f) => [f.line, f.rule]), [
+    [1, "generic-secret-assignment"],
+    [2, "env-secret-assignment"],
+    [3, "url-credentials"],
+  ]);
+  assert.ok(findings.every((f) => f.redacted === "****nX6p"));
+});
+
+test("--staged scans the entire index from a subdirectory with diff.relative enabled", () => {
+  withTempDir((dir) => {
+    const git = initTempGitRepo(dir);
+    git(["config", "diff.relative", "true"]);
+    fs.mkdirSync(path.join(dir, "src"));
+    fs.writeFileSync(path.join(dir, "root.env"), `AWS_KEY=${fakeAwsKey()}\n`);
+    fs.writeFileSync(path.join(dir, "src", "nested.env"), `AWS_KEY=${fakeAwsKey()}\n`);
+    git(["add", "root.env", "src/nested.env"]);
+    const res = runScannerCli(["--staged", "--json"], path.join(dir, "src"));
+    assert.equal(res.status, 1);
+    const report = JSON.parse(res.stdout);
+    assert.deepEqual(report.findings.map((f) => f.path).sort(), ["root.env", "src/nested.env"]);
+    assert.deepEqual(report.warnings, []);
+  });
+});
+
+test("CLI drains a large JSON report through a delayed stdout pipe before exiting", () => {
+  withTempDir((dir) => {
+    const count = 5000;
+    fs.writeFileSync(path.join(dir, "many.txt"), `${fakeAwsKey()}\n`.repeat(count));
+    // Delay actual writes to exercise asynchronous pipe output on every OS.
+    const launcher = `
+      import { pathToFileURL } from 'node:url';
+      const write = process.stdout.write.bind(process.stdout);
+      process.stdout.write = (...args) => {
+        setTimeout(() => write(...args), 20);
+        return true;
+      };
+      await import(pathToFileURL(process.argv[1]).href);
+    `;
+    let result;
+    try {
+      execFileSync(process.execPath, ["--input-type=module", "--eval", launcher, SCANNER_PATH, "--json", dir], {
+        encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 15000,
+      });
+      assert.fail("expected findings exit code 1");
+    } catch (err) {
+      assert.equal(err.status, 1);
+      result = JSON.parse(err.stdout);
+    }
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.findings.length, count);
+    assert.equal(result.findings.at(-1).line, count);
+    assert.deepEqual(result.warnings, []);
+  });
 });

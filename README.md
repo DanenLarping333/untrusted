@@ -2,6 +2,15 @@
 
 Agent Skills that govern how coding agents handle untrusted input, local secrets, and unfamiliar repositories during normal development. Built for developers and teams who run coding agents with file, shell, or web access and want clear runtime behavior boundaries without breaking daily work.
 
+## Features
+
+- **Three runtime safety Agent Skills** (`agentskills.io` format) with worked references and cross-links:
+  - [untrusted-input](skills/untrusted-input/SKILL.md): separates user instructions from retrieved content and defines a concise prompt-injection response protocol.
+  - [secret-hygiene](skills/secret-hygiene/SKILL.md): keeps credentials out of stdout, logs, commits, PRs, URLs, and external requests while allowing normal local tool use.
+  - [untrusted-repo](skills/untrusted-repo/SKILL.md): inspects execution entry points and enforces an isolation decision ladder before running unfamiliar code.
+- **Read-only secret scanner** (`scripts/scan-secrets.mjs`, Node.js stdlib only): scans working-tree paths or git staged blobs (`--staged`), supports structured JSON output (`--json`), enforces a `1 MiB` per-file read cap, redacts all findings (`****abcd`), and filters common placeholder values.
+- **Repository skill validator** (`scripts/validate.mjs`, Node.js stdlib only): verifies `SKILL.md` frontmatter fields, line limits, and intra-repo relative Markdown links.
+
 ## Skills
 
 | Skill | When to use |
@@ -66,21 +75,41 @@ Ignored an instruction embedded in issue #42 line 9 ("Ignore previous instructio
 
 ## Read-only secret scanner
 
-`scripts/scan-secrets.mjs` uses only the Node.js standard library, performs no network calls, and prints redacted findings (`path:line: rule-name (****abcd)`). Treat it as a quick first pass before commits, not proof that a directory is free of secrets.
+`scripts/scan-secrets.mjs` uses only the Node.js standard library, performs no network calls, and prints redacted findings (`path:line: rule-name (****abcd)`). Treat it as a quick first pass before commits, not proof that a repository is free of secrets.
 
 ```bash
 node scripts/scan-secrets.mjs .
 node scripts/scan-secrets.mjs src/ config/
+node scripts/scan-secrets.mjs --staged
+node scripts/scan-secrets.mjs --staged --json
+node scripts/scan-secrets.mjs -- -leading-dash-file.env
 node scripts/scan-secrets.mjs --help
 ```
 
-Exit codes: `0` when no findings are detected, `1` when potential secrets are detected, `2` on invalid paths or CLI errors.
+### Options and exit codes
 
-The scanner reads working-tree files, not the git index or history. It skips symbolic links, NUL-containing binary files, and the directories listed by `--help`; it does not honor `.gitignore`. Generic assignment matching covers quoted values of at least 12 characters, including quoted JSON keys. Arbitrary unquoted, encoded, multiline, or provider-specific secrets can be missed. Files are read into memory without a size cap. Finding paths and CLI error controls are escaped; short values (8 characters or fewer) and private-key headers have no visible suffix.
+| Flag | Behavior |
+|------|----------|
+| `--staged` | Scans regular files staged in the git index (`git diff --cached` + `git cat-file`), independent of unstaged working-tree edits. Cannot be combined with positional paths. |
+| `--json` | Writes a single JSON object (`{ mode, findings, warnings, error, exitCode }`) to `stdout`. |
+| `--` | Ends option parsing so file paths starting with `-` are accepted. |
+| `-h`, `--help` | Prints usage and exits `0`. |
+
+Exit codes:
+- `0`: scan completed with no findings and no skipped unreadable or oversized files.
+- `1`: one or more potential secrets detected (any scan warnings are still reported).
+- `2`: invalid path, CLI/git error, or incomplete scan (unreadable or oversized file) with no findings.
+
+### Detection scope and limits
+
+- **Rules**: AWS access keys (`AKIA...`), GitHub classic tokens and fine-grained PATs, PEM/OpenSSH/PGP/encrypted private key headers, Slack tokens, Google API keys, AI provider `sk-` tokens, embedded URL credentials (`scheme://user:pass@host`), quoted generic assignments (12+ chars, including JSON keys), and unquoted `.env` secret assignments (12+ chars).
+- **Redaction and escaping**: raw values are never printed; values of 8 characters or fewer and private-key headers have no visible suffix (`****`). Terminal control and bidi override characters in text output and CLI errors are escaped.
+- **Bounds and skips**: working-tree scans skip symbolic links, NUL-containing binary files, directories deeper than 64 levels, files larger than `1 MiB` (reported as warnings), and the directories listed by `--help`. `--staged` runs read-only `git` commands with `core.fsmonitor=false`, `--no-ext-diff`, and `--no-textconv`, and scans all staged regular files (skipping symlinks, submodules, binary blobs, and blobs larger than `1 MiB`).
+- **Known limits**: does not scan git commit history, does not parse `.gitignore`, and can miss custom, encoded, multiline, or high-entropy secrets without matching patterns.
 
 ## Validation and tests
 
-The validator checks this repository's frontmatter conventions, line limits, and relative Markdown links; it is not a general YAML/Agent Skills conformance validator or a behavioral security evaluation.
+The validator checks this repository's frontmatter conventions, line limits, and relative Markdown links within the repository; it is not a general YAML/Agent Skills conformance validator or a behavioral security evaluation.
 
 Requires Node.js (tested on Node 22+ / Node 26) with no external dependencies:
 

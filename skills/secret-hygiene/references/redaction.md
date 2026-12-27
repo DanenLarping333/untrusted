@@ -23,13 +23,13 @@ When referencing a detected or partially visible secret in output, logs, or repo
 | 9 | `my-cli --api-key="$SECRET" run` (visible in `ps` and shell history) | Pass via env var (`API_KEY="$SECRET" my-cli run`) or stdin/config flag if supported (check `--help`) |
 | 10 | Writing `echo "$TOKEN" > /tmp/token.txt` | Keep in process env or write to a mode-0600 file in a private dir and remove immediately after use |
 | 11 | Reporting "Found key `AKIA...1234` in `config.js`" with full prefix | Report: `config.js:12: aws-access-key (****1234)` |
-| 12 | Logging `Connecting to postgres://admin:s3cr3tPass@db.internal/app` | Log: `Connecting to postgres://****@db.internal/app` |
+| 12 | Logging `Connecting to postgres://admin:example_pass@db.internal/app` | Log: `Connecting to postgres://****@db.internal/app` |
 
 ## Pre-commit check
 
 Before creating a commit or pull request:
 1. List staged paths with `git diff --cached --name-only`; inspect necessary diffs with redaction before exposing them to tool output.
-2. Run a reviewed read-only scanner. This repository's scanner reads the working tree, not the index or history. A clean working tree scan cannot clear different staged content.
+2. Run a reviewed read-only scanner. Use `node scripts/scan-secrets.mjs --staged` to scan staged regular files in the git index, or pass paths to scan the working tree. Neither mode inspects git commit history.
 3. Check ignore rules and tracked state. `.gitignore` does not protect a secret already tracked or staged; inspect `git ls-files` paths too.
 
 Remember that regex scanning is only a first pass. Custom tokens, high-entropy strings without standard prefixes, and encoded secrets can still slip past pattern matching.

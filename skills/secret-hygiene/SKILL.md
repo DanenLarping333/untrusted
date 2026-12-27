@@ -52,7 +52,7 @@ If a tool or error unexpectedly prints a secret value, do not repeat it verbatim
 ## Code, commits, and accidental exposure
 
 - Never hardcode credentials, tokens, or private keys in source code, tests, or documentation. Use environment variables or clearly synthetic runtime-assembled fixtures in tests.
-- Before committing, review staged changes without exposing secret-bearing lines to tool logs or chat. Check paths first (`git diff --cached --name-only`), then inspect only necessary content with redaction. Use a reviewed first-pass scanner when available. The working-tree scanner does not inspect the git index or history and is **not proof that files are secret-free**.
+- Before committing, review staged changes without exposing secret-bearing lines to tool logs or chat. Check paths first (`git diff --cached --name-only`), then inspect only necessary content with redaction. Use a reviewed first-pass scanner when available (such as `scripts/scan-secrets.mjs --staged` for staged blobs). Regex scanning does not inspect git history and is **not proof that files are secret-free**.
 - If a secret has already been printed to chat, written to a public log, or committed to git, state clearly which credential was exposed and recommend revoking and rotating it immediately. Rewriting git history alone does not invalidate an exposed secret.
 
 ## Related skills

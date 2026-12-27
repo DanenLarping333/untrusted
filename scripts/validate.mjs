@@ -4,7 +4,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const SKILLS_DIR = path.join(REPO_ROOT, "skills");
 const NAME_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 const ALLOWED_KEYS = new Set(["name", "description"]);
 const MAX_NAME_LEN = 64;
@@ -14,8 +13,17 @@ const MAX_REF_LINES = 250;
 const MIN_SKILLS = 3;
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", "build", "coverage", "vendor"]);
 
-function rel(filePath) {
-  return path.relative(REPO_ROOT, filePath).split(path.sep).join("/");
+function rel(repoRoot, filePath) {
+  return path.relative(repoRoot, filePath).split(path.sep).join("/");
+}
+
+function isInsideRoot(rootReal, targetReal) {
+  const relPath = path.relative(rootReal, targetReal);
+  return (
+    relPath !== ".." &&
+    !relPath.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relPath)
+  );
 }
 
 function unquoteYamlScalar(raw) {
@@ -33,8 +41,8 @@ function unquoteYamlScalar(raw) {
   return trimmed;
 }
 
-function parseFrontmatter(content) {
-  const normalized = content.replace(/\r\n/g, "\n");
+export function parseFrontmatter(content) {
+  const normalized = content.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
   const lines = normalized.split("\n");
   if (lines[0] !== "---") {
     return { error: "Missing opening YAML frontmatter delimiter '---' on line 1" };
@@ -111,39 +119,79 @@ function collectMarkdownFiles(dir, out = []) {
   return out;
 }
 
-function stripCodeBlocksAndInlineCode(markdown) {
-  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+function stripInlineCodeSpans(line) {
+  let out = "";
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] !== "`") {
+      out += line[i];
+      i += 1;
+      continue;
+    }
+    let tickCount = 0;
+    while (i + tickCount < line.length && line[i + tickCount] === "`") {
+      tickCount += 1;
+    }
+    const opener = "`".repeat(tickCount);
+    let closeIdx = line.indexOf(opener, i + tickCount);
+    while (
+      closeIdx !== -1 &&
+      (line[closeIdx - 1] === "`" || line[closeIdx + tickCount] === "`")
+    ) {
+      closeIdx = line.indexOf(opener, closeIdx + 1);
+    }
+    if (closeIdx === -1) {
+      out += opener;
+      i += tickCount;
+    } else {
+      i = closeIdx + tickCount;
+    }
+  }
+  return out;
+}
+
+export function stripCodeBlocksAndInlineCode(markdown) {
+  const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
   const out = [];
   let inFence = false;
   let fenceChar = "";
+  let fenceLen = 0;
 
   for (const line of lines) {
-    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
     if (fenceMatch) {
+      const ch = fenceMatch[1][0];
+      const len = fenceMatch[1].length;
+      const trailing = fenceMatch[2].trim();
       if (!inFence) {
         inFence = true;
-        fenceChar = fenceMatch[1][0];
-      } else if (fenceMatch[1][0] === fenceChar) {
+        fenceChar = ch;
+        fenceLen = len;
+        out.push("");
+        continue;
+      }
+      if (ch === fenceChar && len >= fenceLen && trailing === "") {
         inFence = false;
         fenceChar = "";
+        fenceLen = 0;
+        out.push("");
+        continue;
       }
-      out.push("");
-      continue;
     }
     if (inFence) {
       out.push("");
       continue;
     }
-    // Remove inline code spans so link-like examples in backticks are ignored.
-    out.push(line.replace(/`[^`]*`/g, ""));
+    out.push(stripInlineCodeSpans(line));
   }
   return out;
 }
 
-function validateLinks(mdFile, errors) {
+export function validateLinks(mdFile, errors, repoRoot = REPO_ROOT) {
   const content = fs.readFileSync(mdFile, "utf8");
   const cleanedLines = stripCodeBlocksAndInlineCode(content);
   const linkRe = /!?\[[^\]]*\]\(([^)]+)\)/g;
+  const rootReal = fs.realpathSync(repoRoot);
 
   for (let idx = 0; idx < cleanedLines.length; idx += 1) {
     const line = cleanedLines[idx];
@@ -164,20 +212,35 @@ function validateLinks(mdFile, errors) {
       ) {
         continue;
       }
-      const cleanTarget = target.split("#")[0].split("?")[0];
+      let cleanTarget = target.split("#")[0].split("?")[0];
       if (!cleanTarget) {
         continue;
       }
+      try {
+        cleanTarget = decodeURIComponent(cleanTarget);
+      } catch {
+        // Keep raw target if percent-encoding is malformed.
+      }
       const resolved = path.resolve(path.dirname(mdFile), cleanTarget);
-      if (!fs.existsSync(resolved)) {
-        errors.push(`${rel(mdFile)}:${idx + 1}: broken relative link '${target}'`);
+      let resolvedReal = null;
+      try {
+        resolvedReal = fs.realpathSync(resolved);
+      } catch {
+        resolvedReal = null;
+      }
+      if (
+        !isInsideRoot(repoRoot, resolved) ||
+        !resolvedReal ||
+        !isInsideRoot(rootReal, resolvedReal)
+      ) {
+        errors.push(`${rel(repoRoot, mdFile)}:${idx + 1}: broken relative link '${target}'`);
       }
     }
   }
 }
 
 function countLines(filePath) {
-  const content = fs.readFileSync(filePath, "utf8").replace(/\r\n/g, "\n");
+  const content = fs.readFileSync(filePath, "utf8").replace(/\r\n?/g, "\n");
   const lines = content.split("\n");
   if (lines.length > 0 && lines[lines.length - 1] === "") {
     lines.pop();
@@ -185,16 +248,24 @@ function countLines(filePath) {
   return lines.length;
 }
 
-function main() {
+export function validateRepo(repoRoot = REPO_ROOT) {
   const errors = [];
+  const skillsDir = path.join(repoRoot, "skills");
 
-  if (!fs.existsSync(SKILLS_DIR) || !fs.statSync(SKILLS_DIR).isDirectory()) {
+  let hasSkillsDir = false;
+  try {
+    hasSkillsDir = fs.lstatSync(skillsDir).isDirectory();
+  } catch {
+    hasSkillsDir = false;
+  }
+
+  if (!hasSkillsDir) {
     errors.push("skills/: missing skills directory");
   }
 
-  const skillDirs = fs.existsSync(SKILLS_DIR)
+  const skillDirs = hasSkillsDir
     ? fs
-        .readdirSync(SKILLS_DIR, { withFileTypes: true })
+        .readdirSync(skillsDir, { withFileTypes: true })
         .filter((d) => d.isDirectory())
         .map((d) => d.name)
         .sort()
@@ -205,58 +276,78 @@ function main() {
   }
 
   for (const dirName of skillDirs) {
-    const skillDir = path.join(SKILLS_DIR, dirName);
+    const skillDir = path.join(skillsDir, dirName);
     const skillFile = path.join(skillDir, "SKILL.md");
 
-    if (!fs.existsSync(skillFile)) {
-      errors.push(`${rel(skillFile)}: missing SKILL.md`);
+    let isSkillRegularFile = false;
+    try {
+      isSkillRegularFile = fs.lstatSync(skillFile).isFile();
+    } catch {
+      isSkillRegularFile = false;
+    }
+
+    if (!isSkillRegularFile) {
+      errors.push(`${rel(repoRoot, skillFile)}: missing SKILL.md`);
       continue;
     }
 
     const content = fs.readFileSync(skillFile, "utf8");
     const parsed = parseFrontmatter(content);
     if (parsed.error) {
-      errors.push(`${rel(skillFile)}: ${parsed.error}`);
+      errors.push(`${rel(repoRoot, skillFile)}: ${parsed.error}`);
       continue;
     }
 
     const { fields, bodyLines } = parsed;
     for (const key of Object.keys(fields)) {
       if (!ALLOWED_KEYS.has(key)) {
-        errors.push(`${rel(skillFile)}: unexpected frontmatter field '${key}' (only 'name' and 'description' allowed)`);
+        errors.push(
+          `${rel(repoRoot, skillFile)}: unexpected frontmatter field '${key}' (only 'name' and 'description' allowed)`
+        );
       }
     }
 
     if (!fields.name) {
-      errors.push(`${rel(skillFile)}: missing required frontmatter field 'name'`);
+      errors.push(`${rel(repoRoot, skillFile)}: missing required frontmatter field 'name'`);
     } else {
       if (fields.name !== dirName) {
-        errors.push(`${rel(skillFile)}: frontmatter name '${fields.name}' does not match directory '${dirName}'`);
+        errors.push(
+          `${rel(repoRoot, skillFile)}: frontmatter name '${fields.name}' does not match directory '${dirName}'`
+        );
       }
       if (!NAME_RE.test(fields.name)) {
-        errors.push(`${rel(skillFile)}: frontmatter name '${fields.name}' must match ${NAME_RE}`);
+        errors.push(
+          `${rel(repoRoot, skillFile)}: frontmatter name '${fields.name}' must match ${NAME_RE}`
+        );
       }
       if (fields.name.length > MAX_NAME_LEN) {
-        errors.push(`${rel(skillFile)}: frontmatter name exceeds ${MAX_NAME_LEN} characters`);
+        errors.push(`${rel(repoRoot, skillFile)}: frontmatter name exceeds ${MAX_NAME_LEN} characters`);
       }
     }
 
     if (!fields.description || fields.description.trim().length === 0) {
-      errors.push(`${rel(skillFile)}: missing or empty frontmatter field 'description'`);
+      errors.push(`${rel(repoRoot, skillFile)}: missing or empty frontmatter field 'description'`);
     } else if (fields.description.length > MAX_DESC_LEN) {
       errors.push(
-        `${rel(skillFile)}: description is ${fields.description.length} characters (max ${MAX_DESC_LEN})`
+        `${rel(repoRoot, skillFile)}: description is ${fields.description.length} characters (max ${MAX_DESC_LEN})`
       );
     }
 
     if (bodyLines.length > MAX_SKILL_BODY_LINES) {
       errors.push(
-        `${rel(skillFile)}: body is ${bodyLines.length} lines (max ${MAX_SKILL_BODY_LINES})`
+        `${rel(repoRoot, skillFile)}: body is ${bodyLines.length} lines (max ${MAX_SKILL_BODY_LINES})`
       );
     }
 
     const refsDir = path.join(skillDir, "references");
-    if (fs.existsSync(refsDir) && fs.statSync(refsDir).isDirectory()) {
+    let hasRefsDir = false;
+    try {
+      hasRefsDir = fs.lstatSync(refsDir).isDirectory();
+    } catch {
+      hasRefsDir = false;
+    }
+
+    if (hasRefsDir) {
       const refFiles = fs
         .readdirSync(refsDir, { withFileTypes: true })
         .filter((e) => e.isFile() && e.name.endsWith(".md"))
@@ -266,25 +357,52 @@ function main() {
       for (const refFile of refFiles) {
         const lineCount = countLines(refFile);
         if (lineCount > MAX_REF_LINES) {
-          errors.push(`${rel(refFile)}: ${lineCount} lines (max ${MAX_REF_LINES})`);
+          errors.push(`${rel(repoRoot, refFile)}: ${lineCount} lines (max ${MAX_REF_LINES})`);
         }
       }
     }
   }
 
-  const allMarkdown = collectMarkdownFiles(REPO_ROOT).sort();
-  for (const mdFile of allMarkdown) {
-    validateLinks(mdFile, errors);
+  let hasRepoDir = false;
+  try {
+    hasRepoDir = fs.lstatSync(repoRoot).isDirectory();
+  } catch {
+    hasRepoDir = false;
   }
 
+  if (hasRepoDir) {
+    const allMarkdown = collectMarkdownFiles(repoRoot).sort();
+    for (const mdFile of allMarkdown) {
+      validateLinks(mdFile, errors, repoRoot);
+    }
+  }
+
+  return { skillCount: skillDirs.length, errors };
+}
+
+export function main(repoRoot = REPO_ROOT) {
+  const { skillCount, errors } = validateRepo(repoRoot);
   if (errors.length > 0) {
     for (const err of errors) {
       console.error(`ERROR: ${err}`);
     }
-    process.exit(1);
+    return 1;
   }
 
-  console.log(`OK: ${skillDirs.length} skills, all checks passed`);
+  console.log(`OK: ${skillCount} skills, all checks passed`);
+  return 0;
 }
 
-main();
+function isSameExecutablePath(a, b) {
+  const ra = path.resolve(a);
+  const rb = path.resolve(b);
+  return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+}
+
+const isDirectRun =
+  Boolean(process.argv[1]) &&
+  isSameExecutablePath(process.argv[1], fileURLToPath(import.meta.url));
+
+if (isDirectRun) {
+  process.exitCode = main();
+}
