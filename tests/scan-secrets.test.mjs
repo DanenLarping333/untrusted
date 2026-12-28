@@ -624,3 +624,55 @@ test("--staged never lazy-fetches a missing promisor blob, including inherited o
     }
   });
 });
+
+test("--staged treats an isolated promisor=false key conservatively on older Git", () => {
+  withTempDir((dir) => {
+    const git = initTempGitRepo(dir);
+    const token = fakeAwsKey();
+    fs.writeFileSync(path.join(dir, "staged.env"), "AWS_KEY=" + token + "\n");
+    git(["add", "staged.env"]);
+    git(["config", "remote.origin.promisor", "false"]);
+    const configKeys = git(["config", "--local", "--name-only", "--list"]).toLowerCase();
+    assert.ok(!configKeys.includes("extensions.partialclone"));
+    assert.equal(git(["config", "--get", "remote.origin.promisor"]).trim(), "false");
+    let supportsNoLazyFetch = true;
+    try {
+      git(["--no-lazy-fetch", "--version"]);
+    } catch {
+      supportsNoLazyFetch = false;
+    }
+    const trace = path.join(dir, "false-promisor-trace.jsonl");
+    let status = 0, body;
+    try {
+      body = execFileSync(process.execPath, [SCANNER_PATH, "--staged", "--json"], {
+        cwd: dir,
+        env: { ...process.env, GIT_TRACE2_EVENT: trace, GIT_NO_LAZY_FETCH: "0" },
+        encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (error) {
+      status = error.status;
+      body = String(error.stdout);
+    }
+    const report = JSON.parse(body);
+    const events = fs.readFileSync(trace, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
+    assert.ok(events.length > 0, "Trace must capture the scanner's Git subprocesses");
+    assert.equal(events.filter((event) => event.event === "child_start" &&
+      Array.isArray(event.argv) && event.argv.includes("fetch")).length, 0);
+    assert.deepEqual(report.warnings, []);
+    assert.ok(!body.includes(token));
+    if (supportsNoLazyFetch) {
+      assert.equal(status, 1);
+      assert.equal(report.exitCode, 1);
+      assert.equal(report.error, null);
+      assert.equal(report.findings.length, 1);
+    } else {
+      assert.equal(status, 2);
+      assert.equal(report.exitCode, 2);
+      assert.match(report.error, /no-lazy-fetch/i);
+      assert.deepEqual(report.findings, []);
+      const objectCommands = events.filter((event) => event.event === "start" &&
+        Array.isArray(event.argv) && (event.argv.includes("diff") || event.argv.includes("cat-file")));
+      assert.deepEqual(objectCommands, [], "Older Git must stop before staged-object inspection");
+    }
+  });
+});
