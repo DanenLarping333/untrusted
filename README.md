@@ -100,16 +100,22 @@ Exit codes:
 - `1`: one or more potential secrets detected (any scan warnings are still reported).
 - `2`: invalid path, CLI/git error, or incomplete scan (unreadable or oversized file) with no findings.
 
+### Git object safety and compatibility
+
+Staged scans inspect the original object IDs stored in the index, ignoring replacement refs. Missing objects are never fetched on demand, and interactive Git authentication is disabled.
+
+Git with promisor-related configuration must support the global --no-lazy-fetch option. If it does not, the scanner fails closed with exit 2 before reading staged objects; ordinary repositories still work on older Git. The compatibility check reads effective config key names only, never credential-bearing values. This includes conservatively rejecting promisor-related keys on older Git even if a setting is false. Git 2.56.1 (Windows) and 2.43.0 (Ubuntu WSL) exercise the supported and fail-closed branches respectively.
+
 ### Detection scope and limits
 
 - **Rules**: AWS access keys (`AKIA...`), GitHub classic tokens and fine-grained PATs, PEM/OpenSSH/PGP/encrypted private key headers, Slack tokens, Google API keys, AI provider `sk-` tokens, embedded URL credentials (`scheme://user:pass@host`), quoted generic assignments (12+ chars, including JSON keys), and unquoted `.env` secret assignments (12+ chars).
 - **Redaction and escaping**: raw values are never printed; values of 8 characters or fewer and private-key headers have no visible suffix (`****`). Terminal control and bidi override characters in text output and CLI errors are escaped.
-- **Bounds and skips**: working-tree scans skip symbolic links, NUL-containing binary files, directories deeper than 64 levels, files larger than `1 MiB` (reported as warnings), and the directories listed by `--help`. `--staged` runs read-only `git` commands with `core.fsmonitor=false`, `--no-ext-diff`, and `--no-textconv`, and scans all staged regular files (skipping symlinks, submodules, binary blobs, and blobs larger than `1 MiB`).
+- **Bounds and skips**: working-tree scans skip symbolic links, NUL-containing binary files, directories deeper than 64 levels, files larger than `1 MiB` (reported as warnings), and the directories listed by `--help`. `--staged` runs read-only `git` commands with `core.fsmonitor=false`, `--no-ext-diff`, and `--no-textconv`, ignores replacement refs, disables lazy fetching, and scans all staged regular files (skipping symlinks, submodules, binary blobs, and blobs larger than `1 MiB`).
 - **Known limits**: does not scan git commit history, does not parse `.gitignore`, and can miss custom, encoded, multiline, or high-entropy secrets without matching patterns.
 
 ## Validation and tests
 
-The validator checks this repository's frontmatter conventions, line limits, and relative Markdown links within the repository; it is not a general YAML/Agent Skills conformance validator or a behavioral security evaluation.
+The validator checks this repository's frontmatter conventions, line limits, and relative Markdown links within the repository; it is not a general YAML/Agent Skills conformance validator or a behavioral security evaluation. Its lightweight link check preserves spaces inside angle-bracket destinations, including an optional quoted title; it is not a full CommonMark parser.
 
 Requires Node.js (tested on Node 22+ / Node 26) with no external dependencies:
 

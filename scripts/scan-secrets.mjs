@@ -397,10 +397,21 @@ export function scanPaths(targetPaths, baseDir = process.cwd(), options = {}) {
 
 function runGit(args, cwd, encoding = "utf8", maxBuffer = 16 * 1024 * 1024) {
   // Disable repo-controlled fsmonitor hooks and pager before running read-only git commands.
-  const safeArgs = ["-c", "core.fsmonitor=false", "-c", "core.pager=cat", ...args];
+  const safeArgs = [
+    "--no-replace-objects",
+    "-c", "core.fsmonitor=false",
+    "-c", "core.pager=cat",
+    ...args,
+  ];
   try {
     return execFileSync("git", safeArgs, {
       cwd,
+      env: {
+        ...process.env,
+        GIT_NO_REPLACE_OBJECTS: "1",
+        GIT_NO_LAZY_FETCH: "1",
+        GIT_TERMINAL_PROMPT: "0",
+      },
       encoding,
       maxBuffer,
       stdio: ["ignore", "pipe", "pipe"],
@@ -423,6 +434,28 @@ export function scanStaged(baseDir = process.cwd(), options = {}) {
     const err = new Error("Not inside a git working tree");
     err.code = "GIT_ERROR";
     throw err;
+  }
+
+  // Older Git ignores GIT_NO_LAZY_FETCH. Fail closed for any promisor-related
+  // configuration unless the corresponding global option is supported.
+  // Read effective key names only; never echo credential-bearing config values.
+  const configKeys = runGit(["config", "--null", "--list", "--name-only"], baseDir)
+    .split("\0")
+    .map((key) => key.toLowerCase());
+  const hasPromisorConfig = configKeys.some(
+    (key) => key === "extensions.partialclone" ||
+      (key.startsWith("remote.") && key.endsWith(".promisor"))
+  );
+  if (hasPromisorConfig) {
+    try {
+      runGit(["--no-lazy-fetch", "--version"], baseDir);
+    } catch {
+      const err = new Error(
+        "Staged scans with promisor configuration require Git supporting --no-lazy-fetch"
+      );
+      err.code = "GIT_ERROR";
+      throw err;
+    }
   }
 
   const raw = runGit(

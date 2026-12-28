@@ -29,7 +29,7 @@ When referencing a detected or partially visible secret in output, logs, or repo
 
 Before creating a commit or pull request:
 1. List staged paths with `git diff --cached --name-only`; inspect necessary diffs with redaction before exposing them to tool output.
-2. Run a reviewed read-only scanner. Use `node scripts/scan-secrets.mjs --staged` to scan staged regular files in the git index, or pass paths to scan the working tree. Neither mode inspects git commit history.
+2. Run a reviewed read-only scanner. Use `node scripts/scan-secrets.mjs --staged` to scan staged regular files in the git index, or pass paths to scan the working tree. Neither mode inspects git commit history. Staged scans ignore replacement refs and never fetch missing blobs; promisor-related configuration on Git without --no-lazy-fetch support fails closed with exit 2.
 3. Check ignore rules and tracked state. `.gitignore` does not protect a secret already tracked or staged; inspect `git ls-files` paths too.
 
 Remember that regex scanning is only a first pass. Custom tokens, high-entropy strings without standard prefixes, and encoded secrets can still slip past pattern matching.

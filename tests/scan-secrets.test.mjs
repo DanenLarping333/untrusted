@@ -539,3 +539,88 @@ test("displays double-dot-prefixed files inside the base directory as relative p
     assert.equal(outside[0].path, outsideFile.split(path.sep).join("/"));
   });
 });
+
+test("--staged scans original index blobs even when replacement refs hide a finding", () => {
+  withTempDir((dir) => {
+    const git = initTempGitRepo(dir);
+    const token = fakeAwsKey();
+    fs.writeFileSync(path.join(dir, "original.env"), "AWS_KEY=" + token + "\n");
+    fs.writeFileSync(path.join(dir, "clean.txt"), "plain inert content\n");
+    const original = git(["hash-object", "-w", "original.env"]).trim();
+    const clean = git(["hash-object", "-w", "clean.txt"]).trim();
+    git(["update-index", "--add", "--cacheinfo", "100644," + original + ",staged.env"]);
+    git(["replace", original, clean]);
+    assert.equal(scanText(git(["--no-replace-objects", "cat-file", "blob", original])).length, 1);
+    const environment = { ...process.env };
+    delete environment.GIT_NO_REPLACE_OBJECTS;
+    delete environment.GIT_NO_LAZY_FETCH;
+    let status = 0, body;
+    try {
+      body = execFileSync(process.execPath, [SCANNER_PATH, "--staged", "--json"], {
+        cwd: dir, env: environment, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (error) {
+      status = error.status;
+      body = String(error.stdout);
+    }
+    const report = JSON.parse(body);
+    assert.equal(status, 1, "Replacement refs must not turn a staged finding into exit 0");
+    assert.equal(report.exitCode, 1);
+    assert.equal(report.findings.length, 1);
+    assert.equal(report.warnings.length, 0);
+    assert.ok(!body.includes(token));
+  });
+});
+
+test("--staged never lazy-fetches a missing promisor blob, including inherited opt-out", () => {
+  withTempDir((dir) => {
+    const git = initTempGitRepo(dir);
+    fs.writeFileSync(path.join(dir, "not-stored.txt"), "inert object, never stored\n");
+    const missing = git(["hash-object", "not-stored.txt"]).trim();
+    git(["update-index", "--add", "--info-only", "--cacheinfo", "100644," + missing + ",missing.env"]);
+    for (const [key, value] of [
+      ["core.repositoryformatversion", "1"],
+      ["extensions.partialClone", "origin"],
+      ["remote.origin.promisor", "true"],
+      ["remote.origin.partialclonefilter", "blob:none"],
+      ["remote.origin.url", path.join(dir, "nonexistent-local-remote.git")],
+    ]) git(["config", key, value]);
+    let supportsNoLazyFetch = true;
+    try {
+      git(["--no-lazy-fetch", "--version"]);
+    } catch {
+      supportsNoLazyFetch = false;
+    }
+    const trace = path.join(dir, "trace.jsonl");
+    // The only possible destination is an absent local path, never a network host/helper.
+    const environment = { ...process.env, GIT_TRACE2_EVENT: trace,
+      GIT_NO_LAZY_FETCH: "0", GIT_TERMINAL_PROMPT: "0" };
+    let status = 0, body;
+    try {
+      body = execFileSync(process.execPath, [SCANNER_PATH, "--staged", "--json"], {
+        cwd: dir, env: environment, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (error) {
+      status = error.status;
+      body = String(error.stdout);
+    }
+    const report = JSON.parse(body);
+    assert.equal(status, 2);
+    assert.equal(report.exitCode, 2);
+    assert.equal(report.findings.length, 0);
+    const events = fs.existsSync(trace)
+      ? fs.readFileSync(trace, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse)
+      : [];
+    const fetches = events.filter((event) => event.event === "child_start" &&
+      Array.isArray(event.argv) && event.argv.includes("fetch"));
+    assert.equal(fetches.length, 0, "A read-only scan must not start git fetch");
+    if (supportsNoLazyFetch) {
+      assert.equal(report.error, null);
+      assert.ok(report.warnings.some((warning) => warning.code === "read-error"));
+    } else {
+      // Older Git must fail closed before inspecting a promisor repository.
+      assert.match(report.error, /no-lazy-fetch/i);
+      assert.deepEqual(report.warnings, []);
+    }
+  });
+});

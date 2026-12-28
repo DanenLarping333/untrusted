@@ -198,11 +198,18 @@ export function validateLinks(mdFile, errors, repoRoot = REPO_ROOT) {
     let match;
     while ((match = linkRe.exec(line)) !== null) {
       let target = match[1].trim();
-      if (target.startsWith("<") && target.endsWith(">")) {
-        target = target.slice(1, -1).trim();
+      if (target.startsWith("<")) {
+        const end = target.indexOf(">");
+        if (end === -1 || (end + 1 < target.length && !/\s/.test(target[end + 1]))) {
+          errors.push(rel(repoRoot, mdFile) + ":" + (idx + 1) + ": broken relative link '" + target + "'");
+          continue;
+        }
+        // Whitespace inside angle brackets belongs to the destination, not a title.
+        target = target.slice(1, end);
+      } else {
+        // Strip optional title after whitespace only for bare destinations.
+        target = target.split(/\s+/)[0];
       }
-      // Strip optional title after whitespace.
-      target = target.split(/\s+/)[0];
       if (
         !target ||
         target.startsWith("#") ||

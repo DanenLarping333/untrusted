@@ -211,3 +211,44 @@ test("validator CLI drains delayed stderr before exiting with validation errors"
     });
   });
 });
+
+test("accepts complete angle-bracket destinations with spaces and optional titles", () => {
+  withTempRepo((dir) => {
+    writeSkill(dir, "skill-a", { body: [
+      "[plain](<my doc.md>)",
+      '[titled](<my doc.md> "Example title")',
+      "[single](<my doc.md> 'Example title')",
+      "[encoded](my%20doc.md \"Title\")",
+    ].join("\n") });
+    writeSkill(dir, "skill-b");
+    writeSkill(dir, "skill-c");
+    fs.writeFileSync(path.join(dir, "skills", "skill-a", "my doc.md"), "# Present\n");
+    assert.deepEqual(validateRepo(dir).errors, []);
+  });
+});
+
+test("does not accept an existing prefix instead of the full spaced link target", () => {
+  withTempRepo((dir) => {
+    writeSkill(dir, "skill-a", { body: "[broken](<guide missing.md>)\n" });
+    writeSkill(dir, "skill-b");
+    writeSkill(dir, "skill-c");
+    fs.writeFileSync(path.join(dir, "skills", "skill-a", "guide"), "Prefix only\n");
+    const { errors } = validateRepo(dir);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /guide missing\.md/);
+  });
+});
+
+test("angle destinations preserve internal whitespace and reject outside paths", () => {
+  withTempRepo((dir) => {
+    const repo = path.join(dir, "repo");
+    fs.mkdirSync(repo);
+    fs.writeFileSync(path.join(dir, "outside guide.md"), "# Outside\n");
+    writeSkill(repo, "skill-a", { body: '[outside](<../../../outside guide.md> "Title")\n' });
+    writeSkill(repo, "skill-b");
+    writeSkill(repo, "skill-c");
+    const { errors } = validateRepo(repo);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /outside guide\.md/);
+  });
+});
