@@ -26,6 +26,8 @@ Most security skills audit the user's application code for vulnerabilities. This
 - **What this is**: three behavioral Agent Skills written to the [agentskills.io](https://agentskills.io) format, plus one small read-only secret scanner script (`scripts/scan-secrets.mjs`) as a first-pass helper.
 - **What this is not**: a sandbox, an OS permission boundary, a complete secret scanner, or a guarantee against prompt injection. Language models can still make mistakes under adversarial input; pair behavioral rules with real isolation (containers, scoped tokens, and human approval for high-impact actions).
 
+See [SECURITY.md](SECURITY.md) for the security model, scanner hardening invariants, and vulnerability reporting guidance.
+
 ## Installation
 
 Copy the three folders inside `skills/` (`untrusted-input`, `secret-hygiene`, `untrusted-repo`) into your agent's global or project-local skills directory.
