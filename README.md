@@ -77,7 +77,7 @@ Ignored an instruction embedded in issue #42 line 9 ("Ignore previous instructio
 
 ## Read-only secret scanner
 
-`scripts/scan-secrets.mjs` uses only the Node.js standard library, performs no network calls, and prints redacted findings (`path:line: rule-name (****abcd)`). Treat it as a quick first pass before commits, not proof that a repository is free of secrets.
+`scripts/scan-secrets.mjs` uses only the Node.js standard library, performs no network calls, and prints redacted findings (`path:line: rule-name (****abcd)`). Treat it as a quick first pass before commits, not proof that a repository is free of secrets. See [docs/ci-and-hooks.md](docs/ci-and-hooks.md) for pre-commit hook, GitHub Actions, and `--json` integration examples.
 
 ```bash
 node scripts/scan-secrets.mjs .
