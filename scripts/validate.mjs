@@ -401,8 +401,18 @@ export function main(repoRoot = REPO_ROOT) {
 }
 
 function isSameExecutablePath(a, b) {
-  const ra = path.resolve(a);
-  const rb = path.resolve(b);
+  let ra;
+  let rb;
+  try {
+    ra = fs.realpathSync(a);
+  } catch {
+    ra = path.resolve(a);
+  }
+  try {
+    rb = fs.realpathSync(b);
+  } catch {
+    rb = path.resolve(b);
+  }
   return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
 }
 

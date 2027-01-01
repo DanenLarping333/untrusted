@@ -676,3 +676,133 @@ test("--staged treats an isolated promisor=false key conservatively on older Git
     }
   });
 });
+
+test("--staged detects secrets in typechange (symlink replaced by regular file)", () => {
+  withTempDir((dir) => {
+    const git = initTempGitRepo(dir);
+    const linkHash = git(["hash-object", "-w", "--stdin"], { input: "target.txt" }).trim();
+    git(["update-index", "--add", "--cacheinfo", `120000,${linkHash},cfg.env`]);
+    git(["commit", "-m", "add symlink"]);
+
+    const token = fakeAwsKey();
+    const filePath = path.join(dir, "cfg.env");
+    fs.writeFileSync(filePath, `AWS_KEY=${token}\n`);
+    const fileHash = git(["hash-object", "-w", "cfg.env"]).trim();
+    git(["update-index", "--cacheinfo", `100644,${fileHash},cfg.env`]);
+
+    const res = runScannerCli(["--staged", "--json"], dir);
+    assert.equal(res.status, 1);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.findings.length, 1);
+    assert.equal(report.findings[0].path, "cfg.env");
+  });
+});
+
+test("--staged ignores a planted inert git.exe in the target repository root", () => {
+  withTempDir((dir) => {
+    const git = initTempGitRepo(dir);
+    fs.writeFileSync(path.join(dir, "safe.txt"), "hello\n");
+    git(["add", "safe.txt"]);
+    // 0-byte inert file; if cwd is searched before PATH on Windows, spawn fails with EACCES/ENOEXEC.
+    fs.writeFileSync(path.join(dir, "git.exe"), Buffer.alloc(0));
+
+    const res = runScannerCli(["--staged", "--json"], dir);
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.exitCode, 0);
+    assert.deepEqual(report.findings, []);
+
+    // When PATH has no absolute dir containing git, fail closed instead of falling back to cwd.
+    const marker = path.join(dir, "CWD_GIT_EXECUTED");
+    if (process.platform !== "win32") {
+      fs.writeFileSync(path.join(dir, "git"), `#!/bin/sh\necho pwn > "${marker}"\n`, { mode: 0o755 });
+    }
+    let failStatus = 0;
+    let failOut = "";
+    try {
+      failOut = execFileSync(process.execPath, [SCANNER_PATH, "--staged", "--json"], {
+        cwd: dir,
+        env: { ...process.env, PATH: path.delimiter + path.join(dir, "missing-bin"), Path: "" },
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      failStatus = err.status;
+      failOut = String(err.stdout || "");
+    }
+    assert.equal(failStatus, 2);
+    assert.equal(fs.existsSync(marker), false, "planted cwd git must never execute");
+    assert.match(JSON.parse(failOut).error, /git executable not found/i);
+  });
+});
+
+test("detects PGP private key blocks and SECRET_KEY assignments", () => {
+  const pgpHeader = ["-----", "BEGIN PGP ", "PRIVATE KEY BLOCK", "-----"].join("");
+  const secretVal = fakeGenericSecret();
+  const text = [
+    pgpHeader,
+    `DJANGO_SECRET_KEY=${secretVal}`,
+    `secret_key = "${secretVal}"`,
+  ].join("\n");
+  const findings = scanText(text, "settings.env");
+  assert.deepEqual(
+    findings.map((f) => [f.line, f.rule]),
+    [
+      [1, "private-key-block"],
+      [2, "env-secret-assignment"],
+      [3, "generic-secret-assignment"],
+    ]
+  );
+});
+
+test("decodes UTF-16LE and UTF-16BE BOM text files instead of skipping them as binary", () => {
+  withTempDir((dir) => {
+    const token = fakeAwsKey();
+    const content = `AWS_KEY=${token}\n`;
+    const lePayload = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(content, "utf16le")]);
+    const beBody = Buffer.from(content, "utf16le");
+    beBody.swap16();
+    const bePayload = Buffer.concat([Buffer.from([0xfe, 0xff]), beBody]);
+
+    fs.writeFileSync(path.join(dir, "le.env"), lePayload);
+    fs.writeFileSync(path.join(dir, "be.env"), bePayload);
+
+    const res = runScannerCli(["--json", dir], dir);
+    assert.equal(res.status, 1);
+    const report = JSON.parse(res.stdout);
+    assert.deepEqual(report.findings.map((f) => f.path).sort(), ["be.env", "le.env"]);
+
+    const git = initTempGitRepo(dir);
+    git(["add", "le.env", "be.env"]);
+    const stagedRes = runScannerCli(["--staged", "--json"], dir);
+    assert.equal(stagedRes.status, 1);
+    const stagedReport = JSON.parse(stagedRes.stdout);
+    assert.deepEqual(stagedReport.findings.map((f) => f.path).sort(), ["be.env", "le.env"]);
+  });
+});
+
+test("direct-run CLI executes normally when invoked through a symlink or directory junction", () => {
+  withTempDir((dir) => {
+    const scriptsDir = path.dirname(SCANNER_PATH);
+    const linkDir = path.join(dir, "linked-scripts");
+    if (process.platform === "win32") {
+      fs.symlinkSync(scriptsDir, linkDir, "junction");
+    } else {
+      fs.symlinkSync(scriptsDir, linkDir, "dir");
+    }
+    const viaLinkScanner = path.join(linkDir, "scan-secrets.mjs");
+    const viaLinkValidate = path.join(linkDir, "validate.mjs");
+
+    const scanOut = execFileSync(process.execPath, [viaLinkScanner, "--help"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    assert.match(scanOut, /Usage: node scripts\/scan-secrets\.mjs/);
+
+    const valOut = execFileSync(process.execPath, [viaLinkValidate], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    assert.match(valOut, /^OK: \d+ skills, all checks passed/m);
+  });
+});

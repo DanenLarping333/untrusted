@@ -21,7 +21,7 @@ const READ_CHUNK_BYTES = 64 * 1024;
 // Build header pattern dynamically so this source file does not match itself.
 const PRIVATE_KEY_RE = new RegExp(
   "-----" +
-    "BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY" +
+    "BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?" +
     "-----",
   "g"
 );
@@ -65,7 +65,7 @@ export const RULES = [
   {
     name: "generic-secret-assignment",
     regex:
-      /(?:^|[^A-Za-z0-9_-])[A-Za-z0-9_-]{0,40}(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|auth[_-]?key)["']?\s*[:=]\s*(["'])([^"'\r\n]{12,})\1/gi,
+      /(?:^|[^A-Za-z0-9_-])[A-Za-z0-9_-]{0,40}(?:password|passwd|secret(?:[_-]?key)?|token|api[_-]?key|private[_-]?key|access[_-]?key|auth[_-]?key)["']?\s*[:=]\s*(["'])([^"'\r\n]{12,})\1/gi,
     valueGroup: 2,
     generic: true,
     filterPlaceholder: true,
@@ -73,7 +73,7 @@ export const RULES = [
   {
     name: "env-secret-assignment",
     regex:
-      /^\s*(?:export\s+)?(?:[A-Z0-9_]{0,64}_)?(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|PRIVATE_KEY|ACCESS_KEY|AUTH_KEY)\s*=\s*([^\s"'#]{12,})\s*(?:#.*)?$/g,
+      /^\s*(?:export\s+)?(?:[A-Z0-9_]{0,64}_)?(?:PASSWORD|PASSWD|SECRET|SECRET_KEY|TOKEN|API_KEY|PRIVATE_KEY|ACCESS_KEY|AUTH_KEY)\s*=\s*([^\s"'#]{12,})\s*(?:#.*)?$/g,
     valueGroup: 1,
     generic: true,
     filterPlaceholder: true,
@@ -253,6 +253,36 @@ function readBoundedFile(filePath, maxFileBytes) {
   }
 }
 
+function decodeTextBuffer(buf) {
+  if (buf.length >= 2) {
+    // Reject UTF-32LE BOM (FF FE 00 00) as binary rather than UTF-16LE.
+    const isUtf32Le =
+      buf.length >= 4 &&
+      buf[0] === 0xff &&
+      buf[1] === 0xfe &&
+      buf[2] === 0x00 &&
+      buf[3] === 0x00;
+    if (buf[0] === 0xff && buf[1] === 0xfe && !isUtf32Le) {
+      const body = buf.subarray(2);
+      const evenLen = body.length - (body.length % 2);
+      const text = body.subarray(0, evenLen).toString("utf16le");
+      return text.includes("\u0000") ? null : text;
+    }
+    if (buf[0] === 0xfe && buf[1] === 0xff) {
+      const body = buf.subarray(2);
+      const evenLen = body.length - (body.length % 2);
+      const swapped = Buffer.from(body.subarray(0, evenLen));
+      swapped.swap16();
+      const text = swapped.toString("utf16le");
+      return text.includes("\u0000") ? null : text;
+    }
+  }
+  if (isBinaryBuffer(buf)) {
+    return null;
+  }
+  return buf.toString("utf8");
+}
+
 export function scanFile(filePath, baseDir = process.cwd(), options = {}) {
   const maxFileBytes = resolveMaxFileBytes(options.maxFileBytes);
   const warnings = options.warnings;
@@ -286,10 +316,11 @@ export function scanFile(filePath, baseDir = process.cwd(), options = {}) {
     }
     return [];
   }
-  if (isBinaryBuffer(readResult.buffer)) {
+  const text = decodeTextBuffer(readResult.buffer);
+  if (text === null) {
     return [];
   }
-  return scanText(readResult.buffer.toString("utf8"), displayPath);
+  return scanText(text, displayPath);
 }
 
 function walkPath(targetPath, baseDir, findings, options, depth = 0) {
@@ -395,19 +426,54 @@ export function scanPaths(targetPaths, baseDir = process.cwd(), options = {}) {
   return findings;
 }
 
+function resolveGitExecutable() {
+  const rawPath = process.env.PATH || process.env.Path || "";
+  const names = process.platform === "win32" ? ["git.exe"] : ["git"];
+  for (const rawDir of rawPath.split(path.delimiter)) {
+    const dir = rawDir.trim().replace(/^"(.*)"$/, "$1");
+    if (!dir || !path.isAbsolute(dir)) {
+      continue;
+    }
+    for (const name of names) {
+      const candidate = path.join(dir, name);
+      try {
+        const st = fs.statSync(candidate);
+        if (!st.isFile()) {
+          continue;
+        }
+        if (process.platform !== "win32") {
+          fs.accessSync(candidate, fs.constants.X_OK);
+        }
+        return candidate;
+      } catch {
+        // Keep searching PATH entries.
+      }
+    }
+  }
+  return null;
+}
+
 function runGit(args, cwd, encoding = "utf8", maxBuffer = 16 * 1024 * 1024) {
-  // Disable repo-controlled fsmonitor hooks and pager before running read-only git commands.
+  // Resolve git from absolute PATH entries only (never fall back to bare "git")
+  // and pass -C so a repo-planted git/git.exe in cwd is never executed.
+  const gitBin = resolveGitExecutable();
+  if (!gitBin) {
+    const err = new Error("git executable not found on absolute PATH");
+    err.code = "GIT_ERROR";
+    throw err;
+  }
   const safeArgs = [
+    "-C", cwd,
     "--no-replace-objects",
     "-c", "core.fsmonitor=false",
     "-c", "core.pager=cat",
     ...args,
   ];
   try {
-    return execFileSync("git", safeArgs, {
-      cwd,
+    return execFileSync(gitBin, safeArgs, {
       env: {
         ...process.env,
+        NoDefaultCurrentDirectoryInExePath: "1",
         GIT_NO_REPLACE_OBJECTS: "1",
         GIT_NO_LAZY_FETCH: "1",
         GIT_TERMINAL_PROMPT: "0",
@@ -469,7 +535,7 @@ export function scanStaged(baseDir = process.cwd(), options = {}) {
       "--no-abbrev",
       "--no-renames",
       "-z",
-      "--diff-filter=ACMR",
+      "--diff-filter=ACMRT",
     ],
     baseDir
   );
@@ -541,10 +607,11 @@ export function scanStaged(baseDir = process.cwd(), options = {}) {
       continue;
     }
 
-    if (isBinaryBuffer(buf)) {
+    const text = decodeTextBuffer(buf);
+    if (text === null) {
       continue;
     }
-    findings.push(...scanText(buf.toString("utf8"), relPath));
+    findings.push(...scanText(text, relPath));
   }
 
   return { findings, warnings };
@@ -697,8 +764,18 @@ export function main(argv = process.argv.slice(2), baseDir = process.cwd()) {
 }
 
 function isSameExecutablePath(a, b) {
-  const ra = path.resolve(a);
-  const rb = path.resolve(b);
+  let ra;
+  let rb;
+  try {
+    ra = fs.realpathSync(a);
+  } catch {
+    ra = path.resolve(a);
+  }
+  try {
+    rb = fs.realpathSync(b);
+  } catch {
+    rb = path.resolve(b);
+  }
   return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
 }
 
