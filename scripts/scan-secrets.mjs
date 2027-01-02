@@ -22,14 +22,28 @@ const READ_CHUNK_BYTES = 64 * 1024;
 const PRIVATE_KEY_RE = new RegExp(
   "-----" +
     "BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?" +
-    "-----",
+    "-----" +
+    "|---- BEGIN SSH2 (?:ENCRYPTED )?PRIVATE KEY ----",
   "g"
 );
+
+const ENV_KEYWORDS =
+  "(?:PASSWORD|PASSWD|SECRET|SECRET_KEY|SECRET_ACCESS_KEY|TOKEN|API_KEY|PRIVATE_KEY|ACCESS_KEY|AUTH_KEY)";
+
+// Unquoted source-code expressions (not literals) that the case-insensitive rule must ignore.
+function isCodeReference(value) {
+  const v = value.replace(/[,;]+$/, "");
+  return (
+    /^[A-Za-z_$]+$/.test(v.replace(/_/g, "")) ||
+    /^[A-Za-z_$][\w$]{0,31}(?:\??\.[A-Za-z_$][\w$]{0,31})+$/.test(v) ||
+    /^[A-Za-z_$][\w$.]*(?:\(.*\)|\[.*\]|\()$/.test(v)
+  );
+}
 
 export const RULES = [
   {
     name: "aws-access-key",
-    regex: /\bAKIA[0-9A-Z]{16}\b/g,
+    regex: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
   },
   {
     name: "github-token",
@@ -46,6 +60,18 @@ export const RULES = [
   {
     name: "slack-token",
     regex: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
+  },
+  {
+    name: "slack-token",
+    regex: /\bxapp-[A-Za-z0-9-]{10,}\b/g,
+  },
+  {
+    name: "stripe-key",
+    regex: /\b[sr]k_live_[A-Za-z0-9]{16,}\b/g,
+  },
+  {
+    name: "npm-token",
+    regex: /\bnpm_[A-Za-z0-9]{36}\b/g,
   },
   {
     name: "google-api-key",
@@ -65,18 +91,32 @@ export const RULES = [
   {
     name: "generic-secret-assignment",
     regex:
-      /(?:^|[^A-Za-z0-9_-])[A-Za-z0-9_-]{0,40}(?:password|passwd|secret(?:[_-]?key)?|token|api[_-]?key|private[_-]?key|access[_-]?key|auth[_-]?key)["']?\s*[:=]\s*(["'])([^"'\r\n]{12,})\1/gi,
+      /(?:^|[^A-Za-z0-9_-])[A-Za-z0-9_-]{0,40}(?:password|passwd|secret(?:[_-]?key)?|token|api[_-]?key|private[_-]?key|access[_-]?key|auth[_-]?key)["']?\s*[:=]\s*(["'])((?:\\.|(?!\1)[^\\\r\n]){12,})\1/gi,
     valueGroup: 2,
     generic: true,
     filterPlaceholder: true,
   },
   {
     name: "env-secret-assignment",
-    regex:
-      /^\s*(?:export\s+)?(?:[A-Z0-9_]{0,64}_)?(?:PASSWORD|PASSWD|SECRET|SECRET_KEY|TOKEN|API_KEY|PRIVATE_KEY|ACCESS_KEY|AUTH_KEY)\s*=\s*([^\s"'#]{12,})\s*(?:#.*)?$/g,
+    regex: new RegExp(
+      `^\\s*(?:export\\s+)?(?:[A-Z0-9_]{0,64}_)?${ENV_KEYWORDS}\\s*=\\s*([^\\s"'#]{12,})\\s*(?:#.*)?$`,
+      "gm"
+    ),
     valueGroup: 1,
     generic: true,
     filterPlaceholder: true,
+  },
+  {
+    // Any key case, INI/YAML/properties style.
+    name: "env-secret-assignment",
+    regex: new RegExp(
+      `^\\s*(?:-\\s+)?(?:export\\s+)?(?:[A-Z0-9_.-]{0,64}[_.-])?${ENV_KEYWORDS}\\s*[=:]\\s*([^\\s"'#]{12,})\\s*(?:#.*)?$`,
+      "gim"
+    ),
+    valueGroup: 1,
+    generic: true,
+    filterPlaceholder: true,
+    ignoreValue: isCodeReference,
   },
 ];
 
@@ -149,7 +189,10 @@ export function scanText(text, displayPath = "<memory>") {
         if (!rawValue) {
           continue;
         }
-        if (rule.filterPlaceholder && isPlaceholderValue(rawValue)) {
+        if (
+          (rule.filterPlaceholder && isPlaceholderValue(rawValue)) ||
+          rule.ignoreValue?.(rawValue)
+        ) {
           continue;
         }
 
@@ -182,6 +225,21 @@ export function scanText(text, displayPath = "<memory>") {
   }
 
   return findings;
+}
+
+// NUL bytes never hide content: scan once with NULs as separators and once with
+// them removed (covers BOM-less UTF-16/32 and NUL-split tokens).
+function scanContent(text, displayPath) {
+  if (!text.includes("\u0000")) {
+    return scanText(text, displayPath);
+  }
+  const unique = new Map();
+  for (const replacement of [" ", ""]) {
+    for (const finding of scanText(text.replaceAll("\u0000", replacement), displayPath)) {
+      unique.set(`${finding.line}:${finding.rule}:${finding.redacted}`, finding);
+    }
+  }
+  return [...unique.values()];
 }
 
 function toDisplayPath(filePath, baseDir) {
@@ -266,7 +324,7 @@ function decodeTextBuffer(buf) {
       const body = buf.subarray(2);
       const evenLen = body.length - (body.length % 2);
       const text = body.subarray(0, evenLen).toString("utf16le");
-      return text.includes("\u0000") ? null : text;
+      return text;
     }
     if (buf[0] === 0xfe && buf[1] === 0xff) {
       const body = buf.subarray(2);
@@ -274,11 +332,11 @@ function decodeTextBuffer(buf) {
       const swapped = Buffer.from(body.subarray(0, evenLen));
       swapped.swap16();
       const text = swapped.toString("utf16le");
-      return text.includes("\u0000") ? null : text;
+      return text;
     }
   }
   if (isBinaryBuffer(buf)) {
-    return null;
+    return buf.toString("latin1");
   }
   return buf.toString("utf8");
 }
@@ -304,6 +362,11 @@ export function scanFile(filePath, baseDir = process.cwd(), options = {}) {
   }
 
   if (readResult.skipped) {
+    warnings?.push({
+      path: displayPath,
+      code: "skipped-target",
+      message: "Not a regular file; nothing was scanned",
+    });
     return [];
   }
   if (readResult.tooLarge) {
@@ -316,11 +379,7 @@ export function scanFile(filePath, baseDir = process.cwd(), options = {}) {
     }
     return [];
   }
-  const text = decodeTextBuffer(readResult.buffer);
-  if (text === null) {
-    return [];
-  }
-  return scanText(text, displayPath);
+  return scanContent(decodeTextBuffer(readResult.buffer), displayPath);
 }
 
 function walkPath(targetPath, baseDir, findings, options, depth = 0) {
@@ -339,6 +398,16 @@ function walkPath(targetPath, baseDir, findings, options, depth = 0) {
     throw err;
   }
 
+  // Links found during traversal are skipped by design; a link or special file
+  // named directly by the caller must not look like a clean scan.
+  if (depth === 0 && !stat.isFile() && !stat.isDirectory()) {
+    options.warnings?.push({
+      path: toDisplayPath(targetPath, baseDir),
+      code: "skipped-target",
+      message: "Symbolic link or special file; nothing was scanned",
+    });
+    return;
+  }
   if (stat.isSymbolicLink()) {
     return;
   }
@@ -607,11 +676,7 @@ export function scanStaged(baseDir = process.cwd(), options = {}) {
       continue;
     }
 
-    const text = decodeTextBuffer(buf);
-    if (text === null) {
-      continue;
-    }
-    findings.push(...scanText(text, relPath));
+    findings.push(...scanContent(decodeTextBuffer(buf), relPath));
   }
 
   return { findings, warnings };
@@ -644,7 +709,8 @@ Options:
   -h, --help    Show this help message and exit
 
 Skipped directories (working tree): ${Array.from(SKIP_DIRS).join(", ")}
-Binary files (containing NUL bytes), symbolic links, directories deeper than ${MAX_DIR_DEPTH}, and files over ${DEFAULT_MAX_FILE_BYTES} bytes are skipped.
+Binary files are scanned as bytes. Symbolic links found while walking, directories deeper than ${MAX_DIR_DEPTH}, and files over ${DEFAULT_MAX_FILE_BYTES} bytes are skipped.
+A symbolic link or special file named as a target is reported as a warning.
 
 Exit codes:
   0  Scan completed with no findings and no skipped unreadable/oversized files

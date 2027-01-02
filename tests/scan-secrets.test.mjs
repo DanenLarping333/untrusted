@@ -154,7 +154,7 @@ test("filters obvious placeholders and avoids duplicate generic findings on spec
   assert.equal(findings[0].line, 1);
 });
 
-test("produces zero findings on clean files and skips ignored directories and binaries", () => {
+test("produces zero findings on clean files and skips ignored directories, scans binaries", () => {
   withTempDir((dir) => {
     fs.writeFileSync(
       path.join(dir, "clean.js"),
@@ -167,7 +167,7 @@ test("produces zero findings on clean files and skips ignored directories and bi
     fs.writeFileSync(path.join(dir, "image.bin"), binaryBuf);
 
     const findings = scanPaths([dir], dir);
-    assert.equal(findings.length, 0);
+    assert.deepEqual(findings.map((f) => f.path), ["image.bin"]);
   });
 });
 
@@ -332,14 +332,14 @@ test("scans git staged index accurately with --staged", () => {
     assert.equal(parsed.findings[0].rule, "aws-access-key");
     assert.ok(!stagedHit.stdout.includes(aws));
 
-    // Staged binary blob is skipped; oversized staged blob records warning via API cap.
+    // Staged binary blob is scanned; oversized staged blob records warning via API cap.
     const bin = Buffer.from([0x00, 0x01, ...Buffer.from(aws)]);
     fs.writeFileSync(path.join(dir, "blob.bin"), bin);
     fs.writeFileSync(path.join(dir, "app.txt"), "a".repeat(200));
     git(["add", "blob.bin", "app.txt"]);
 
     const capped = scanStaged(dir, { maxFileBytes: 64 });
-    assert.equal(capped.findings.length, 0);
+    assert.deepEqual(capped.findings.map((f) => f.path), ["blob.bin"]);
     assert.equal(capped.warnings.length, 1);
     assert.equal(capped.warnings[0].code, "file-too-large");
     assert.equal(capped.warnings[0].path, "app.txt");

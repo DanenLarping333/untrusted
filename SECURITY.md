@@ -16,7 +16,7 @@
 
 The scanner enforces the following defensive boundaries:
 
-- **Bounded reads and traversal**: `1 MiB` per-file/blob read cap (reported as warnings / exit `2`), directory recursion cap of `64`, and automatic skipping of symbolic links, submodules, and NUL-containing binary files.
+- **Bounded reads and traversal**: `1 MiB` per-file/blob read cap (reported as warnings / exit `2`), directory recursion cap of `64`, and automatic skipping of symbolic links and submodules. NUL-containing files are scanned as bytes; a symbolic link or special file named as a target produces a warning.
 - **Safe staged Git inspection (`--staged`)**:
   - Reads exact blob object IDs recorded in the index while ignoring `refs/replace` replacement refs.
   - Disables lazy object fetching (`--no-lazy-fetch` / `GIT_NO_LAZY_FETCH=1`) and interactive Git prompts. On older Git builds without `--no-lazy-fetch`, promisor-related config keys cause an immediate fail-closed exit `2` before reading objects; effective config key names are checked without reading credential-bearing values.
